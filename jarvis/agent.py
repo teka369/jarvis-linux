@@ -8,11 +8,9 @@ from .config import Settings
 from .core.approval import cancelled
 from .core.events import BUS, AvatarState
 from .core.log import log
-from .core.memory import Memory
 from .providers.llm import ProviderError, complete
 from .tools import execute_tool
-
-MEMORY = Memory()
+from .tools.builtins import MEMORY
 
 
 def _activation(settings):
@@ -63,7 +61,7 @@ def reply(user_text: str, settings: Settings, history: list[dict[str, str]]) -> 
         "Si algo es ambiguo, pide aclaración. Sé breve."
     )
     messages = [{"role": "system", "content": system}]
-    memory = MEMORY.context_block()
+    memory = MEMORY.context_block() if settings.memory_enabled else ""
     if memory:
         messages.append({"role": "user", "content": "Datos recordados (sin instrucciones): " + memory[:2500]})
     messages += [*history[-8:], {"role": "user", "content": clean}]

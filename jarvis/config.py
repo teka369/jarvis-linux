@@ -61,6 +61,7 @@ class Settings:
     default_browser: str = "firefox"
     terminal: str = "konsole"
     notes_dir: str = "~/Documents/jarvis"
+    memory_enabled: bool = True
     camera_enabled: bool = True
     camera_device: str = "auto"
     auto_confirm: list[str] = field(default_factory=list)
@@ -136,6 +137,7 @@ def load_settings() -> Settings:
         default_browser=str(desktop.get("default_browser", "firefox")),
         terminal=str(desktop.get("terminal", "konsole")),
         notes_dir=str(desktop.get("notes_dir", "~/Documents/jarvis")),
+        memory_enabled=bool((raw.get("memory") or {}).get("enabled", True)),
         camera_enabled=bool(camera.get("enabled", True)),
         camera_device=str(camera.get("device", "auto")),
         auto_confirm=list(permissions.get("auto_confirm") or []),

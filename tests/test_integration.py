@@ -87,6 +87,7 @@ def test_generated_files_preserve_user_changes(tmp_path):
     assert custom.read_text() == "a custom user preference"
     assert other.read_text() == "user"
     assert not (root / "waybar.css").exists()
+    assert not (root / ".managed.json").exists()
 
 
 def test_ipc_is_private_exclusive_and_bounded(tmp_path, monkeypatch):

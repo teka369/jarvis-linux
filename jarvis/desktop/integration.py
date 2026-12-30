@@ -111,7 +111,7 @@ def sync(profile, mode="preview", folder=None):
             if mode == "apply":
                 _atomic(path, content)
                 known[name] = _hash(content.encode())
-    if mode == "remove" and not known:
+    if mode == "remove":
         manifest.unlink(missing_ok=True)
     elif mode != "preview" and report:
         _atomic(manifest, json.dumps(known))

@@ -41,8 +41,12 @@ def main(argv=None):
     parser.add_argument("mode", nargs="?", default="ui", choices=MODES)
     parser.add_argument("prompt", nargs="*")
     parser.add_argument("--silent", action="store_true", help="Responder solo por texto")
-    args = parser.parse_args(argv)
-    settings = load_settings()
+    args = parser.parse_intermixed_args(argv)
+    try:
+        settings = load_settings()
+    except Exception as exc:
+        print(f"Revisa config.yaml y .env ({type(exc).__name__}).", file=sys.stderr)
+        return 2
     if args.silent:
         settings.tts_engine = "off"
     arg = " ".join(args.prompt).strip()
@@ -73,16 +77,26 @@ def main(argv=None):
             )
             return 0
         if args.mode in {"ui", "preview", "listen"}:
-            if args.mode != "preview" and ipc.send("wake" if args.mode == "listen" else "show"):
+            initial = "trigger" if args.mode == "ui" and arg == "trigger" else args.mode
+            if initial != "preview" and ipc.send(
+                {"listen": "wake", "trigger": "trigger"}.get(initial, "show")
+            ):
                 return 0
             from .ui.session import run_ui
 
-            return run_ui("trigger" if args.mode == "ui" and arg == "trigger" else args.mode, settings)
+            return run_ui(initial, settings)
         if args.mode == "trigger":
             if not ipc.send("trigger"):
                 # Start without blocking the compositor shortcut, preserving the first activation.
                 subprocess.Popen(
-                    [sys.executable, "-m", "jarvis", "ui", "trigger"],
+                    [
+                        sys.executable,
+                        *(["-I"] if sys.flags.isolated else []),
+                        "-m",
+                        "jarvis",
+                        "ui",
+                        "trigger",
+                    ],
                     stdin=subprocess.DEVNULL,
                     start_new_session=True,
                 )

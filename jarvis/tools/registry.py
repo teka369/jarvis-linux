@@ -46,6 +46,8 @@ class ToolRegistry:
             return f"Herramienta desconocida: {name}"
         try:
             validate(tool, arguments)
+            if name in {"remember", "recall"} and not settings.memory_enabled:
+                return "PERMISO_DENEGADO: La memoria está desactivada."
             decision = evaluate(
                 tool.capabilities,
                 camera_enabled=settings.camera_enabled,

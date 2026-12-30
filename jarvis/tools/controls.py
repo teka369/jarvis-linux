@@ -21,10 +21,12 @@ def controls(args, _settings, activate=False):
     Atspi.set_timeout(500, 1000)
     desktop = Atspi.get_desktop(0)
     pending = deque()
+    truncated = desktop.get_child_count() > 100
     for i in range(min(100, desktop.get_child_count())):
         app = desktop.get_child_at_index(i)
         if not app:
             continue
+        truncated |= app.get_child_count() > 40
         for j in range(min(app.get_child_count(), 40)):
             window = app.get_child_at_index(j)
             if window and window.get_state_set().contains(Atspi.StateType.ACTIVE):
@@ -49,16 +51,19 @@ def controls(args, _settings, activate=False):
                     not query or (label.casefold() == query if activate else query in label.casefold())
                 ):
                     found.append((label, item.get_role_name(), action))
-        for i in range(min(item.get_child_count(), max(0, 2000 - len(pending)))):
+        children = item.get_child_count()
+        limit = max(0, 2000 - len(pending))
+        truncated |= children > limit
+        for i in range(min(children, limit)):
             child = item.get_child_at_index(i)
             if child:
                 pending.append(child)
     if not activate:
         rows = [f"{role} | {name[:120]}" for name, role, _ in found[:60]]
-        if pending:
+        if pending or truncated:
             rows.append("Búsqueda parcial. Usa una captura si el control no aparece.")
         return "\n".join(rows) or "Sin controles visibles para esa consulta."
-    if not query or pending or len(found) != 1:
+    if not query or pending or truncated or len(found) != 1:
         raise ValueError("Objetivo ambiguo o recorrido incompleto. Usa una captura o precisa el nombre.")
     label, _, action = found[0]
     if check_active(args["title"]) != wid or not action.do_action(0):

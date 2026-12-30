@@ -90,3 +90,13 @@ def test_cancel_is_checked_after_inference(monkeypatch):
         assert "detenida" in agent.reply("prueba", Settings(), [])
     finally:
         cancelled.reset(key)
+
+
+@pytest.mark.parametrize(
+    "args", [["text", "--silent", "Jarvis, ¿estás ahí?"], ["text", "Hola Jarvis", "--silent"]]
+)
+def test_cli_voice_flag_order(args, capsys):
+    from jarvis.app import main
+
+    assert main(args) == 0
+    assert "Aquí estoy" in capsys.readouterr().out

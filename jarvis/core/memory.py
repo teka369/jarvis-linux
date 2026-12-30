@@ -25,6 +25,7 @@ class Memory:
 
     def _save(self) -> None:
         self.path.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.path.chmod(0o600)
 
     def remember(self, key: str, value: str) -> str:
         self._data.setdefault("facts", {})[key.strip()] = value.strip()
