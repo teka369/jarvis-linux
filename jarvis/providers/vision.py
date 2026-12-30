@@ -21,30 +21,36 @@ def describe_image(path: Path, prompt: str, settings: Settings) -> str:
     if not path.exists() or path.stat().st_size < 200:
         return "CAPTURA_FALLIDA: no hay un frame válido."
     errors: list[str] = []
-    if settings.gemini_api_key:
+    for name in settings.vision_order:
+        if name not in {"gemini", "groq", "openrouter"} or not getattr(settings, f"{name}_api_key"):
+            continue
         try:
-            return _gemini(path, prompt, settings)
+            if name == "gemini":
+                return _gemini(path, prompt, settings)
+            return _compatible_vision(path, prompt, settings, name)
         except Exception as exc:
-            errors.append(f"gemini: {_redact(exc)}")
-    if settings.groq_api_key:
-        try:
-            return _groq_vision(path, prompt, settings)
-        except Exception as exc:
-            errors.append(f"groq: {_redact(exc)}")
+            errors.append(f"{name}: {_redact(exc)}")
     if errors:
         return "VISION_FALLIDA: " + " | ".join(errors)
-    return "No hay proveedor de visión (GEMINI_API_KEY o GROQ_API_KEY)."
+    return "VISION_FALLIDA: revisa vision_order y las claves."
 
 
 def _gemini(path: Path, prompt: str, settings: Settings) -> str:
     mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
     payload = {
-        "contents": [{
-            "parts": [
-                {"text": prompt or "Describe con precisión lo que ves."},
-                {"inline_data": {"mime_type": mime, "data": base64.b64encode(path.read_bytes()).decode("ascii")}},
-            ]
-        }]
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt or "Describe con precisión lo que ves."},
+                    {
+                        "inline_data": {
+                            "mime_type": mime,
+                            "data": base64.b64encode(path.read_bytes()).decode("ascii"),
+                        }
+                    },
+                ]
+            }
+        ]
     }
     models = [settings.gemini_vision_model, *GEMINI_MODELS]
     last = "sin intentos"
@@ -70,23 +76,29 @@ def _gemini(path: Path, prompt: str, settings: Settings) -> str:
     raise RuntimeError(last)
 
 
-def _groq_vision(path: Path, prompt: str, settings: Settings) -> str:
+def _compatible_vision(path: Path, prompt: str, settings: Settings, name: str) -> str:
+    from .llm import BASES
+
     mime = "image/png" if path.suffix.lower() == ".png" else "image/jpeg"
     b64 = base64.b64encode(path.read_bytes()).decode("ascii")
     payload = {
-        "model": "meta-llama/llama-4-scout-17b-16e-instruct",
+        "model": settings.openrouter_vision_model
+        if name == "openrouter"
+        else "meta-llama/llama-4-scout-17b-16e-instruct",
         "temperature": 0.2,
-        "messages": [{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": prompt or "Describe what you see."},
-                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-            ],
-        }],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt or "Describe what you see."},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                ],
+            }
+        ],
     }
     response = httpx.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+        f"{BASES[name]}/chat/completions",
+        headers={"Authorization": "Bearer " + getattr(settings, f"{name}_api_key")},
         json=payload,
         timeout=90,
     )

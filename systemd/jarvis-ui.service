@@ -1,12 +1,15 @@
 [Unit]
-Description=Jarvis Linux avatar UI
-After=graphical-session.target
+Description=Jarvis Linux · asistente de escritorio
+PartOf=graphical-session.target
+After=graphical-session-pre.target pipewire.service
+Conflicts=jarvis.service
 
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/jarvis ui
 Restart=on-failure
-RestartSec=3
+RestartSec=4
+UMask=0077
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

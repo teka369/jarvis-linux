@@ -27,17 +27,37 @@ def assert_safe_command(command: str, settings: Settings) -> list[str]:
     if not parts:
         raise SafetyError("Comando vacío.")
     binary = Path(parts[0]).name
-    if settings.allowed_bins and binary not in settings.allowed_bins:
-        raise SafetyError(
-            f"'{binary}' no está en la lista blanca. Agrégalo en config.yaml si lo necesitas."
-        )
+    if binary != parts[0] or binary not in settings.allowed_bins:
+        raise SafetyError(f"'{binary}' no está en la lista blanca. Agrégalo en config.yaml si lo necesitas.")
     return parts
 
 
 def assert_safe_path(path: str) -> Path:
-    target = Path(path).expanduser().resolve()
+    if not path.strip():
+        raise SafetyError("Falta la ruta.")
+    target = (HOME / Path(path).expanduser()).resolve()
     try:
-        target.relative_to(HOME)
+        relative = target.relative_to(HOME)
     except ValueError as exc:
         raise SafetyError("Solo puedo escribir archivos dentro de tu home.") from exc
+    secrets = {
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".codex",
+        ".grok",
+        ".claude",
+        ".netrc",
+        ".git-credentials",
+        ".kube",
+        ".pki",
+    }
+    if any(p in secrets or p.startswith(".env") or p.endswith((".pem", ".key")) for p in relative.parts):
+        raise SafetyError("Ruta de credenciales protegida.")
+    if relative.parts[:2] in {(".config", "jarvis-linux"), (".local", "bin")} or relative.parts[:3] == (
+        ".local",
+        "share",
+        "jarvis-linux",
+    ):
+        raise SafetyError("Los datos internos de Jarvis no se modifican con herramientas genéricas.")
     return target

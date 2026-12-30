@@ -16,6 +16,10 @@ def transcribe(path: Path, settings: Settings) -> str:
     errors: list[str] = []
     for name in settings.stt_order:
         try:
+            if name == "vosk":
+                from .local import transcript
+
+                return transcript(path, settings)
             if name == "groq":
                 return _groq(path, settings)
             if name == "gemini":
@@ -56,9 +60,7 @@ def _gemini(path: Path, settings: Settings) -> str:
         "contents": [
             {
                 "parts": [
-                    {
-                        "text": "Transcribe este audio en el idioma original. Devuelve solo la transcripción."
-                    },
+                    {"text": "Transcribe este audio en el idioma original. Devuelve solo la transcripción."},
                     {
                         "inline_data": {
                             "mime_type": "audio/wav",
@@ -71,9 +73,9 @@ def _gemini(path: Path, settings: Settings) -> str:
     }
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{settings.gemini_vision_model}:generateContent?key={settings.gemini_api_key}"
+        f"{settings.gemini_vision_model}:generateContent"
     )
-    response = httpx.post(url, json=payload, timeout=90)
+    response = httpx.post(url, json=payload, headers={"x-goog-api-key": settings.gemini_api_key}, timeout=90)
     response.raise_for_status()
     text = _gemini_text(response.json())
     if not text:

@@ -1,0 +1,92 @@
+import pytest
+
+from jarvis import agent
+from jarvis.config import Settings
+from jarvis.core.approval import reviewer
+from jarvis.tools import get_registry
+
+
+@pytest.mark.parametrize(
+    "greeting", ["Jarvis, hola", "Jarvis, ¿estás ahí?", "Hola Jarvis", "Jarvis, háblame", "JARVIS"]
+)
+def test_local_greeting(greeting):
+    assert agent.contains_wake(greeting, Settings())
+    assert "Aquí estoy" in agent.reply(greeting, Settings(llm_order=[]), [])
+
+
+def test_word_boundaries():
+    assert not agent.contains_wake("jarviscript", Settings())
+
+
+def test_multi_step_replans_after_each_action(monkeypatch):
+    actions = []
+    requests = []
+
+    def completion(messages, settings):
+        requests.append(messages[-1]["content"])
+        n = len(requests)
+        if n == 4:
+            return {"text": "Terminado"}
+        return {
+            "tools": [
+                {"name": ["open_url", "focus_window", "activate_control"][n - 1], "arguments": {}},
+                {"name": "should_never_run", "arguments": {}},
+            ]
+        }
+
+    def execute(name, args, settings):
+        actions.append(name)
+        return f"observado {name}"
+
+    monkeypatch.setattr(agent, "complete", completion)
+    monkeypatch.setattr(agent, "execute_tool", execute)
+    assert agent.reply("abre YouTube y pulsa el botón", Settings(), []) == "Terminado"
+    assert actions == ["open_url", "focus_window", "activate_control"]
+    assert "observado open_url" in requests[1]
+    assert "observado focus_window" in requests[2]
+
+
+def test_bounded_loop(monkeypatch):
+    actions = []
+    monkeypatch.setattr(agent, "complete", lambda *a: {"tools": [{"name": "abc", "arguments": {}}]})
+    monkeypatch.setattr(agent, "execute_tool", lambda *a: actions.append(1) or "ok")
+    assert "detuve" in agent.reply("prueba", Settings(max_steps=3), [])
+    assert len(actions) == 3
+
+
+def test_model_cannot_approve_delete(tmp_path, monkeypatch):
+    monkeypatch.setattr("jarvis.safety.HOME", tmp_path)
+    target = tmp_path / "keep"
+    target.touch()
+    registry = get_registry()
+    args = {"path": str(target)}
+    s = Settings(auto_confirm=["DESTRUCTIVE"])
+    for token in ("confirmed", "confirm"):
+        assert "inesperados" in registry.execute("delete_path", {**args, token: True}, s)
+    key = reviewer.set(lambda *a: False)
+    try:
+        monkeypatch.setattr(
+            agent, "complete", lambda *a: {"tools": [{"name": "delete_path", "arguments": args}]}
+        )
+        assert "cancelada" in agent.reply("si existe déjalo, ok", s, [])
+        assert target.is_file()
+    finally:
+        reviewer.reset(key)
+
+
+def test_cancel_is_checked_after_inference(monkeypatch):
+    from jarvis.core.approval import cancelled
+
+    stopped = []
+
+    def complete(*_):
+        stopped.append(True)
+        return {"tools": [{"name": "open_url", "arguments": {}}]}
+
+    monkeypatch.setattr(agent, "complete", complete)
+    monkeypatch.setattr(agent, "execute_tool", lambda *a: pytest.fail("should not run"))
+    key = cancelled.set(lambda: bool(stopped))
+    try:
+        assert "detenida" in agent.reply("prueba", Settings(), [])
+    finally:
+        cancelled.reset(key)

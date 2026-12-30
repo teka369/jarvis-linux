@@ -20,6 +20,8 @@ class EventBus:
     def __init__(self) -> None:
         self._state = AvatarState.IDLE
         self._energy = 0.0
+        self.caption = ""
+        self.wake_active = False
         self._lock = Lock()
         self._listeners: list[Callable[[AvatarState, float], None]] = []
 

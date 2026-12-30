@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import tempfile
 from pathlib import Path
 
 import edge_tts
 import numpy as np
-import sounddevice as sd
 import soundfile as sf
 
 from ..config import Settings
+from ..core.approval import cancelled
 from ..core.events import BUS
 
 
@@ -25,12 +26,26 @@ async def _synthesize(text: str, settings: Settings, dest: Path) -> None:
 
 def speak(text: str, settings: Settings) -> None:
     cleaned = " ".join(text.split())
-    if not cleaned:
+    if not cleaned or settings.tts_engine == "off" or cancelled.get()():
         return
-    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+    import sounddevice as sd
+
+    local = settings.tts_engine == "espeak"
+    with tempfile.NamedTemporaryFile(suffix=".wav" if local else ".mp3", delete=False) as tmp:
         path = Path(tmp.name)
     try:
-        asyncio.run(_synthesize(cleaned, settings, path))
+        if local:
+            subprocess.run(
+                ["espeak-ng", "-v", settings.language, "-w", str(path), "--stdin"],
+                input=cleaned,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+        else:
+            asyncio.run(_synthesize(cleaned, settings, path))
+        if cancelled.get()():
+            return
         audio, rate = sf.read(path, dtype="float32")
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
@@ -64,7 +79,11 @@ def speak(text: str, settings: Settings) -> None:
             blocksize=hop,
             callback=callback,
         ):
-            sd.sleep(int(len(audio) / rate * 1000) + 80)
+            for _ in range(int(len(audio) / rate * 20) + 2):
+                if cancelled.get()():
+                    break
+                sd.sleep(50)
         BUS.set_energy(0.0)
     finally:
+        BUS.set_energy(0.0)
         path.unlink(missing_ok=True)

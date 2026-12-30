@@ -13,20 +13,104 @@ from ..core.permissions import Capability
 from ..safety import assert_safe_path
 from .base import Tool
 from .desktop_control import extra_desktop_tools
+from .editor import editor_tools
 
 
 def extra_tools() -> list[Tool]:
-    return [
-        Tool("mkdir", "Crea una carpeta dentro del home.", {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}, [Capability.WRITE], _mkdir),
-        Tool("move_path", "Mueve o renombra un archivo/carpeta del home.", {"type": "object", "properties": {"src": {"type": "string"}, "dst": {"type": "string"}}, "required": ["src", "dst"]}, [Capability.WRITE], _move),
-        Tool("copy_path", "Copia un archivo o carpeta del home.", {"type": "object", "properties": {"src": {"type": "string"}, "dst": {"type": "string"}}, "required": ["src", "dst"]}, [Capability.WRITE], _copy),
-        Tool("find_files", "Busca archivos por nombre en una carpeta del home.", {"type": "object", "properties": {"root": {"type": "string"}, "name": {"type": "string"}}, "required": ["name"]}, [Capability.READ], _find),
-        Tool("web_search", "Busca en DuckDuckGo y devuelve títulos y enlaces.", {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}, [Capability.NETWORK], _web),
-        Tool("pacman_search", "Busca paquetes en pacman/CachyOS.", {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}, [Capability.READ, Capability.SYSTEM], _pacman_search),
-        Tool("pacman_install", "Instala un paquete oficial con pacman. Requiere confirmed=true.", {"type": "object", "properties": {"package": {"type": "string"}, "confirmed": {"type": "boolean"}}, "required": ["package"]}, [Capability.EXECUTE, Capability.SYSTEM, Capability.DESTRUCTIVE], _pacman_install),
-        Tool("open_editor", "Abre un archivo o carpeta en VS Code, Cursor o Kate.", {"type": "object", "properties": {"path": {"type": "string"}, "editor": {"type": "string"}}, "required": ["path"]}, [Capability.EXECUTE], _open_editor),
-        Tool("scaffold_html", "Crea una carpeta con index.html y la abre en el editor.", {"type": "object", "properties": {"path": {"type": "string"}, "title": {"type": "string"}}, "required": ["path"]}, [Capability.WRITE, Capability.EXECUTE], _scaffold),
-    ] + extra_desktop_tools()
+    return (
+        [
+            Tool(
+                "mkdir",
+                "Crea una carpeta dentro del home.",
+                {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+                [Capability.WRITE],
+                _mkdir,
+            ),
+            Tool(
+                "move_path",
+                "Mueve o renombra un archivo/carpeta del home.",
+                {
+                    "type": "object",
+                    "properties": {"src": {"type": "string"}, "dst": {"type": "string"}},
+                    "required": ["src", "dst"],
+                },
+                [Capability.WRITE],
+                _move,
+            ),
+            Tool(
+                "copy_path",
+                "Copia un archivo o carpeta del home.",
+                {
+                    "type": "object",
+                    "properties": {"src": {"type": "string"}, "dst": {"type": "string"}},
+                    "required": ["src", "dst"],
+                },
+                [Capability.WRITE],
+                _copy,
+            ),
+            Tool(
+                "find_files",
+                "Busca archivos por nombre en una carpeta del home.",
+                {
+                    "type": "object",
+                    "properties": {"root": {"type": "string"}, "name": {"type": "string"}},
+                    "required": ["name"],
+                },
+                [Capability.READ],
+                _find,
+            ),
+            Tool(
+                "web_search",
+                "Busca en DuckDuckGo y devuelve títulos y enlaces.",
+                {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+                [Capability.NETWORK],
+                _web,
+            ),
+            Tool(
+                "pacman_search",
+                "Busca paquetes en pacman/CachyOS.",
+                {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+                [Capability.READ, Capability.SYSTEM],
+                _pacman_search,
+            ),
+            Tool(
+                "pacman_install",
+                "Instala un paquete oficial con pacman.",
+                {"type": "object", "properties": {"package": {"type": "string"}}, "required": ["package"]},
+                [Capability.EXECUTE, Capability.SYSTEM, Capability.DESTRUCTIVE],
+                _pacman_install,
+            ),
+            Tool(
+                "open_editor",
+                "Abre un archivo o carpeta en VS Code (code), Cursor o Kate. line y column desde 1.",
+                {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "editor": {"type": "string"},
+                        "line": {"type": "integer"},
+                        "column": {"type": "integer"},
+                    },
+                    "required": ["path"],
+                },
+                [Capability.EXECUTE],
+                _open_editor,
+            ),
+            Tool(
+                "scaffold_html",
+                "Crea una carpeta con index.html y la abre en el editor.",
+                {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}, "title": {"type": "string"}},
+                    "required": ["path"],
+                },
+                [Capability.WRITE, Capability.EXECUTE],
+                _scaffold,
+            ),
+        ]
+        + extra_desktop_tools()
+        + editor_tools()
+    )
 
 
 def _mkdir(args: dict[str, Any], _s: Any) -> str:
@@ -52,7 +136,7 @@ def _copy(args: dict[str, Any], _s: Any) -> str:
         return f"No existe {src}"
     dst.parent.mkdir(parents=True, exist_ok=True)
     if src.is_dir():
-        shutil.copytree(src, dst, dirs_exist_ok=True)
+        shutil.copytree(src, dst, symlinks=True)
     else:
         shutil.copy2(src, dst)
     return f"Copié {src} → {dst}"
@@ -92,13 +176,13 @@ def _pacman_search(args: dict[str, Any], _s: Any) -> str:
     q = str(args.get("query") or "").strip()
     if not shutil.which("pacman"):
         return "No está pacman."
-    out = subprocess.run(["pacman", "-Ss", q], capture_output=True, text=True, timeout=25)
+    out = subprocess.run(["pacman", "-Ss", "--", q], capture_output=True, text=True, timeout=25)
     return (out.stdout or out.stderr or "Sin paquetes.")[:1500]
 
 
 def _pacman_install(args: dict[str, Any], _s: Any) -> str:
     pkg = re.sub(r"[^a-zA-Z0-9_+.-]", "", str(args.get("package") or ""))
-    if not pkg:
+    if not pkg or pkg.startswith("-"):
         return "Paquete inválido."
     cmd = ["pacman", "-S", "--needed", "--noconfirm", pkg]
     if os_geteuid() != 0:
@@ -112,24 +196,39 @@ def _pacman_install(args: dict[str, Any], _s: Any) -> str:
 
 def os_geteuid() -> int:
     import os
+
     return os.geteuid()
 
 
 def _open_editor(args: dict[str, Any], _s: Any) -> str:
     path = assert_safe_path(str(args.get("path") or ""))
     pref = str(args.get("editor") or "").strip()
-    for name in ([pref] if pref else []) + ["code", "cursor", "kate", "kwrite"]:
-        if name and shutil.which(name):
-            subprocess.Popen([name, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return f"Abrí {path} con {name}"
-    return "No encontré VS Code, Cursor ni Kate."
+    allowed = ["code", "codium", "cursor", "kate", "kwrite"]
+    pref = {"vscode": "code", "visual studio code": "code"}.get(pref.lower(), pref.lower())
+    if pref and pref not in allowed:
+        raise ValueError("Editor no admitido.")
+    for name in [pref] if pref else allowed:
+        if not shutil.which(name):
+            continue
+        cmd = [name, str(path)]
+        if "line" in args or "column" in args:
+            line, col = args.get("line", 1), args.get("column", 1)
+            if min(line, col) < 1 or not path.is_file():
+                raise ValueError("Se necesita un archivo y una posición válida.")
+            if name in {"kate", "kwrite"}:
+                cmd = [name, "--line", str(line), "--column", str(col), str(path)]
+            else:
+                cmd = [name, "--goto", f"{path}:{line}:{col}"]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return f"Solicité abrir {path} con {name}."
+    return "Error: no encontré el editor solicitado."
 
 
 def _scaffold(args: dict[str, Any], settings: Any) -> str:
     path = assert_safe_path(str(args.get("path") or ""))
     path.mkdir(parents=True, exist_ok=True)
     title = str(args.get("title") or path.name)
-    (path / "index.html").write_text(
+    assert_safe_path(str(path / "index.html")).write_text(
         f"<!doctype html>\n<html lang=es><meta charset=utf-8><title>{title}</title>"
         f"<body><h1>{title}</h1><p>Creado por Jarvis.</p></body></html>\n",
         encoding="utf-8",

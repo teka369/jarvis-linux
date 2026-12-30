@@ -7,3 +7,12 @@ Terminal=false
 Type=Application
 Categories=Utility;AudioVideo;
 StartupNotify=false
+Actions=Speak;Hide;
+
+[Desktop Action Speak]
+Name=Hablar con Jarvis
+Exec=jarvis trigger
+
+[Desktop Action Hide]
+Name=Ocultar
+Exec=jarvis hide

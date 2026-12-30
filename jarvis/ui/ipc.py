@@ -1,79 +1,91 @@
+"""Single-user FIFO for short, atomic control messages. It cannot carry prompts or approvals."""
+
 from __future__ import annotations
 
-import json
-import socket
+import fcntl
+import os
+import stat
 from pathlib import Path
 
-SOCK = Path.home() / ".cache" / "jarvis-linux" / "ui.sock"
+PIPE = Path(os.getenv("XDG_RUNTIME_DIR", Path.home() / ".cache")) / "jarvis-linux" / "ui.fifo"
+COMMANDS = {
+    "ping",
+    "trigger",
+    "listen",
+    "once",
+    "ptt-start",
+    "ptt-stop",
+    "hide",
+    "show",
+    "cancel",
+    "wake",
+    "quit",
+}
 
 
-def _ensure() -> None:
-    SOCK.parent.mkdir(parents=True, exist_ok=True)
-
-
-def send(command: str, **payload: object) -> bool:
-    _ensure()
-    if not SOCK.exists():
+def send(command: str) -> bool:
+    if command not in COMMANDS:
         return False
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(0.6)
-            sock.connect(str(SOCK))
-            sock.sendall(json.dumps({"cmd": command, **payload}).encode("utf-8"))
-        return True
-    except OSError:
+        info = PIPE.lstat()
+        if not stat.S_ISFIFO(info.st_mode) or info.st_uid != os.getuid():
+            return False
+        fd = os.open(PIPE, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         try:
-            SOCK.unlink()
-        except OSError:
-            pass
+            if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+                return False
+            os.write(fd, (command + "\n").encode("ascii"))
+            return True
+        finally:
+            os.close(fd)
+    except OSError:
         return False
 
 
-def is_running() -> bool:
+def is_running():
     return send("ping")
 
 
 class Server:
-    def __init__(self, on_command) -> None:
+    def __init__(self, on_command):
         self.on_command = on_command
-        self._sock: socket.socket | None = None
+        self._fd = self._lock = None
+        self.tail = b""
 
-    def start(self) -> None:
-        _ensure()
-        if SOCK.exists():
-            try:
-                SOCK.unlink()
-            except OSError:
-                pass
-        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._sock.bind(str(SOCK))
-        self._sock.listen(8)
-        self._sock.setblocking(False)
+    def start(self):
+        PIPE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if PIPE.parent.is_symlink() or PIPE.parent.stat().st_uid != os.getuid():
+            raise PermissionError("Revisa el directorio de sesión de Jarvis.")
+        PIPE.parent.chmod(0o700)
+        self._lock = PIPE.with_suffix(".lock").open("a")
+        try:
+            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if PIPE.is_symlink() or (PIPE.exists() and not PIPE.is_fifo()):
+                raise ValueError("El canal de Jarvis ya existe y no es una tubería.")
+            PIPE.unlink(missing_ok=True)
+            os.mkfifo(PIPE, 0o600)
+            self._fd = os.open(PIPE, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+        except Exception:
+            self._lock.close()
+            raise
 
-    def poll(self) -> None:
-        if not self._sock:
+    def poll(self):
+        if self._fd is None:
             return
         try:
-            conn, _ = self._sock.accept()
+            data = os.read(self._fd, 4096)
         except BlockingIOError:
             return
-        with conn:
-            raw = conn.recv(4096)
-        if not raw:
-            return
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError:
-            return
-        self.on_command(str(data.get("cmd") or ""), data)
+        *lines, tail = (self.tail + data).split(b"\n")
+        self.tail = tail[:32]
+        for line in lines:
+            cmd = line.decode("ascii", "replace")
+            if cmd in COMMANDS:
+                self.on_command(cmd, {})
 
-    def close(self) -> None:
-        if self._sock:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-        try:
-            SOCK.unlink()
-        except OSError:
-            pass
+    def close(self):
+        if self._fd is not None:
+            os.close(self._fd)
+            PIPE.unlink(missing_ok=True)
+            self._lock.close()
+            self._fd = None

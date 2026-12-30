@@ -2,72 +2,58 @@ from __future__ import annotations
 
 import time
 import wave
+from collections import deque
 from pathlib import Path
 
 import numpy as np
-import sounddevice as sd
 
 from ..config import Settings
+from ..core.events import BUS
 
 
-def _rms(frame: np.ndarray) -> float:
-    if frame.size == 0:
-        return 0.0
-    return float(np.sqrt(np.mean(np.square(frame), dtype=np.float64)))
+def record_utterance(settings: Settings, dest: Path, primed=False, stop=None, held=False) -> Path:
+    """Monophonic PCM, short pre-roll to preserve initial consonants, no fake silence."""
+    import sounddevice as sd
 
-
-def record_utterance(settings: Settings, dest: Path, primed: bool = False) -> Path:
     rate = settings.sample_rate
-    block = int(rate * 0.02)
-    max_seconds = 6.5 if primed else min(settings.max_utterance_seconds, 8.0)
-    max_frames = int(rate * max_seconds)
-    silence_needed = max(8, int(0.45 / 0.02))
-    started = primed
-    silent_blocks = 0
-    voiced = 0
-    chunks: list[np.ndarray] = []
-    frames = 0
-    peak = 0.0
-    noise_samples: list[float] = []
-    deadline = time.time() + max_seconds + 0.8
-
+    block = round(rate * 0.02)
+    pre = deque(maxlen=14)
+    chunks = []
+    silent = voiced = 0
+    start = time.monotonic()
+    gate = max(0.001, settings.energy_threshold)
     with sd.InputStream(samplerate=rate, channels=1, dtype="float32", blocksize=block) as stream:
-        while time.time() < deadline and frames < max_frames:
+        while not (stop and stop.is_set()):
+            if len(chunks) * block >= rate * settings.max_utterance_seconds:
+                break
+            if not chunks and time.monotonic() - start >= (5 if primed else 8):
+                break
             data, _ = stream.read(block)
-            mono = np.squeeze(data).astype(np.float32, copy=False)
-            energy = _rms(mono)
-            if len(noise_samples) < 12:
-                noise_samples.append(energy)
-            noise = float(np.median(noise_samples)) if noise_samples else 0.004
-            gate = max(settings.energy_threshold, noise * 3.2 + 0.01)
-            if energy > peak:
-                peak = energy
-            if not started:
-                if energy >= gate:
-                    started = True
-                    chunks.append(mono.copy())
-                    frames += mono.size
-                    voiced += 1
+            frame = np.ravel(data).copy()
+            energy = float(np.sqrt(np.mean(frame * frame)))
+            if primed:
+                BUS.set_energy(energy * 8)
+            if not chunks and energy < gate:
+                pre.append(frame)
                 continue
-            chunks.append(mono.copy())
-            frames += mono.size
-            talking = energy >= max(gate, peak * 0.22)
-            if talking:
+            if not chunks:
+                chunks.extend(pre)
+            chunks.append(frame)
+            if energy >= gate:
+                silent = 0
                 voiced += 1
-                silent_blocks = 0
             else:
-                silent_blocks += 1
-                if voiced >= 6 and silent_blocks >= silence_needed:
+                silent += 1
+                if not held and silent * 0.02 >= settings.silence_seconds:
                     break
-                if primed and voiced == 0 and frames > rate * 1.2 and silent_blocks >= silence_needed:
-                    break
-
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    audio = np.concatenate(chunks) if chunks else np.zeros(rate // 5, dtype=np.float32)
-    pcm = np.clip(audio * 32767.0, -32768, 32767).astype(np.int16)
-    with wave.open(str(dest), "wb") as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(rate)
-        wav.writeframes(pcm.tobytes())
+    BUS.set_energy(0)
+    if voiced < 4:
+        dest.write_bytes(b"")
+        return dest
+    pcm = np.clip(np.concatenate(chunks) * 32767, -32768, 32767).astype("<i2")
+    with wave.open(str(dest), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(rate)
+        output.writeframes(pcm.tobytes())
     return dest
