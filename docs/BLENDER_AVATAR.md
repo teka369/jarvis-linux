@@ -1,13 +1,5 @@
-# Avatar 3D en Blender
+# Avatar de escritorio
 
-Grok no controla Blender en tu PC. Tú corres el script.
+El modelo que aparece en `jarvis ui` se genera en `jarvis/ui/avatar/companion.py` y funciona sin Blender. Para previsualizar sus estados ejecuta `jarvis preview`. Si EGL u OpenGL 3.3 no están disponibles, Jarvis usa la galaxia. También puedes seleccionarla desde el menú contextual.
 
-Blender 4.x → Scripting → Open
-`~/Escritorio/jarvis-linux/tools/blender_jarvis_avatar.py`
-Run Script.
-
-Exporta:
-- `~/.local/share/jarvis-linux/avatar.glb`
-- `~/Escritorio/jarvis-linux/assets/jarvis_humanoid.glb`
-
-En Jarvis: clic derecho → Avatar humanoide.
+El experimento de Blender en `tools/blender_jarvis_avatar.py` se conserva para trabajar por separado. Los GLB que produce no se cargan en el visor actual. Revisa las rutas de exportación y guarda tu escena de trabajo antes de usar ese script en una escena aparte.

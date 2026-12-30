@@ -7,12 +7,13 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..core.memory import Memory
 from ..core.permissions import Capability
 from ..providers.vision import describe_image
-from ..safety import SafetyError, assert_safe_command, assert_safe_path
-from ..vision.camera import CameraError, capture_frame, list_cameras, probe
+from ..safety import assert_safe_command, assert_safe_path
+from ..vision.camera import CameraError, capture_frame, probe
 from .base import Tool
 from .workspace import extra_tools
 
@@ -22,23 +23,141 @@ MEMORY = Memory()
 
 def all_tools() -> list[Tool]:
     return [
-        Tool("open_url", "Abre una URL en el navegador.", {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}, [Capability.NETWORK, Capability.EXECUTE], _open_url),
-        Tool("open_app", "Abre una aplicación (firefox, kate, dolphin, konsole, code...).", {"type": "object", "properties": {"app": {"type": "string"}, "args": {"type": "string"}}, "required": ["app"]}, [Capability.EXECUTE], _open_app),
-        Tool("close_app", "Cierra una aplicación por nombre de proceso (pkill -x).", {"type": "object", "properties": {"app": {"type": "string"}, "confirmed": {"type": "boolean"}}, "required": ["app"]}, [Capability.EXECUTE, Capability.SYSTEM], _close_app),
-        Tool("run_command", "Ejecuta un comando de la lista blanca.", {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}, [Capability.EXECUTE, Capability.SYSTEM], _run_command),
-        Tool("write_file", "Crea o sobrescribe un archivo dentro del home.", {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}, [Capability.WRITE], _write_file),
-        Tool("read_file", "Lee un archivo de texto del home (máx 8KB).", {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}, [Capability.READ], _read_file),
-        Tool("list_dir", "Lista un directorio del home.", {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}, [Capability.READ], _list_dir),
-        Tool("delete_path", "Elimina un archivo del home. Requiere confirmed=true.", {"type": "object", "properties": {"path": {"type": "string"}, "confirmed": {"type": "boolean"}}, "required": ["path"]}, [Capability.WRITE, Capability.DESTRUCTIVE], _delete_path),
-        Tool("look_camera", "Captura un frame de la webcam y lo analiza.", {"type": "object", "properties": {"prompt": {"type": "string"}}}, [Capability.CAMERA, Capability.NETWORK], _look_camera),
-        Tool("camera_status", "Lista cámaras detectadas.", {"type": "object", "properties": {}}, [Capability.READ], _camera_status),
-        Tool("screenshot", "Captura la pantalla y la describe.", {"type": "object", "properties": {"prompt": {"type": "string"}}}, [Capability.READ, Capability.NETWORK], _screenshot),
-        Tool("notify", "Notificación de escritorio.", {"type": "object", "properties": {"title": {"type": "string"}, "body": {"type": "string"}}, "required": ["body"]}, [Capability.SYSTEM], _notify),
-        Tool("system_status", "CPU load, RAM y hora.", {"type": "object", "properties": {}}, [Capability.READ, Capability.SYSTEM], _system_status),
-        Tool("set_volume", "Cambia el volumen (0-150).", {"type": "object", "properties": {"percent": {"type": "integer"}}, "required": ["percent"]}, [Capability.SYSTEM], _set_volume),
-        Tool("media_control", "play/pause/next/previous con playerctl.", {"type": "object", "properties": {"action": {"type": "string"}}, "required": ["action"]}, [Capability.SYSTEM], _media),
-        Tool("remember", "Guarda un hecho en memoria.", {"type": "object", "properties": {"key": {"type": "string"}, "value": {"type": "string"}}, "required": ["key", "value"]}, [Capability.WRITE], _remember),
-        Tool("recall", "Recupera hechos de memoria.", {"type": "object", "properties": {"key": {"type": "string"}}}, [Capability.READ], _recall),
+        Tool(
+            "open_url",
+            "Abre una URL en el navegador.",
+            {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
+            [Capability.NETWORK, Capability.EXECUTE],
+            _open_url,
+        ),
+        Tool(
+            "open_app",
+            "Abre una aplicación (firefox, kate, dolphin, konsole, code...).",
+            {
+                "type": "object",
+                "properties": {"app": {"type": "string"}, "args": {"type": "string"}},
+                "required": ["app"],
+            },
+            [Capability.EXECUTE],
+            _open_app,
+        ),
+        Tool(
+            "close_app",
+            "Cierra una aplicación por nombre de proceso (pkill -x).",
+            {"type": "object", "properties": {"app": {"type": "string"}}, "required": ["app"]},
+            [Capability.EXECUTE, Capability.SYSTEM],
+            _close_app,
+        ),
+        Tool(
+            "run_command",
+            "Ejecuta un comando de la lista blanca.",
+            {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+            [Capability.EXECUTE, Capability.SYSTEM],
+            _run_command,
+        ),
+        Tool(
+            "write_file",
+            "Crea o sobrescribe un archivo dentro del home.",
+            {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"],
+            },
+            [Capability.WRITE],
+            _write_file,
+        ),
+        Tool(
+            "read_file",
+            "Lee un archivo de texto del home (máx 8KB).",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            [Capability.READ],
+            _read_file,
+        ),
+        Tool(
+            "list_dir",
+            "Lista un directorio del home.",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            [Capability.READ],
+            _list_dir,
+        ),
+        Tool(
+            "delete_path",
+            "Elimina un archivo del home.",
+            {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            [Capability.WRITE, Capability.DESTRUCTIVE],
+            _delete_path,
+        ),
+        Tool(
+            "look_camera",
+            "Captura un frame de la webcam y lo analiza.",
+            {"type": "object", "properties": {"prompt": {"type": "string"}}},
+            [Capability.CAMERA, Capability.NETWORK],
+            _look_camera,
+        ),
+        Tool(
+            "camera_status",
+            "Lista cámaras detectadas.",
+            {"type": "object", "properties": {}},
+            [Capability.READ],
+            _camera_status,
+        ),
+        Tool(
+            "screenshot",
+            "Captura la pantalla y la describe.",
+            {"type": "object", "properties": {"prompt": {"type": "string"}}},
+            [Capability.READ, Capability.NETWORK],
+            _screenshot,
+        ),
+        Tool(
+            "notify",
+            "Notificación de escritorio.",
+            {
+                "type": "object",
+                "properties": {"title": {"type": "string"}, "body": {"type": "string"}},
+                "required": ["body"],
+            },
+            [Capability.SYSTEM],
+            _notify,
+        ),
+        Tool(
+            "system_status",
+            "CPU load, RAM y hora.",
+            {"type": "object", "properties": {}},
+            [Capability.READ, Capability.SYSTEM],
+            _system_status,
+        ),
+        Tool(
+            "set_volume",
+            "Cambia el volumen (0-150).",
+            {"type": "object", "properties": {"percent": {"type": "integer"}}, "required": ["percent"]},
+            [Capability.SYSTEM],
+            _set_volume,
+        ),
+        Tool(
+            "media_control",
+            "play/pause/next/previous con playerctl.",
+            {"type": "object", "properties": {"action": {"type": "string"}}, "required": ["action"]},
+            [Capability.SYSTEM],
+            _media,
+        ),
+        Tool(
+            "remember",
+            "Guarda un hecho en memoria.",
+            {
+                "type": "object",
+                "properties": {"key": {"type": "string"}, "value": {"type": "string"}},
+                "required": ["key", "value"],
+            },
+            [Capability.WRITE],
+            _remember,
+        ),
+        Tool(
+            "recall",
+            "Recupera hechos de memoria.",
+            {"type": "object", "properties": {"key": {"type": "string"}}},
+            [Capability.READ],
+            _recall,
+        ),
     ] + extra_tools()
 
 
@@ -47,11 +166,16 @@ def _open_url(args: dict[str, Any], settings: Any) -> str:
     if not url:
         return "Falta la URL."
     if not url.startswith(("http://", "https://")):
+        if ":" in url.split("/")[0]:
+            raise ValueError("Esquema de URL no admitido.")
         url = "https://" + url
+    parts = urlsplit(url)
+    if not parts.hostname or parts.username or parts.password or any(c.isspace() for c in url):
+        raise ValueError("Se requiere una URL web válida sin credenciales.")
     browser = settings.default_browser
     cmd = [browser, url] if shutil.which(browser) else ["xdg-open", url]
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return f"Abrí {url}"
+    return f"Solicité abrir {url}"
 
 
 def _open_app(args: dict[str, Any], settings: Any) -> str:
@@ -65,7 +189,7 @@ def _open_app(args: dict[str, Any], settings: Any) -> str:
 
 def _close_app(args: dict[str, Any], settings: Any) -> str:
     app = Path(str(args.get("app") or "")).name
-    if not app:
+    if not app or app.startswith("-"):
         return "Falta el nombre de la app."
     completed = subprocess.run(["pkill", "-x", app], capture_output=True, text=True)
     if completed.returncode == 0:
@@ -84,6 +208,8 @@ def _run_command(args: dict[str, Any], settings: Any) -> str:
 
 def _write_file(args: dict[str, Any], _settings: Any) -> str:
     path = assert_safe_path(str(args.get("path") or ""))
+    if path.exists() and not path.is_file():
+        raise ValueError("No es un archivo normal.")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(str(args.get("content") or ""), encoding="utf-8")
     return f"Escribí {path}"
@@ -93,7 +219,10 @@ def _read_file(args: dict[str, Any], _settings: Any) -> str:
     path = assert_safe_path(str(args.get("path") or ""))
     if not path.exists():
         return f"No existe {path}"
-    return path.read_text(encoding="utf-8", errors="replace")[:8192]
+    if not path.is_file():
+        raise ValueError("Se requiere un archivo normal.")
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        return stream.read(8192)
 
 
 def _list_dir(args: dict[str, Any], _settings: Any) -> str:
@@ -115,12 +244,15 @@ def _delete_path(args: dict[str, Any], _settings: Any) -> str:
 
 
 def _look_camera(args: dict[str, Any], settings: Any) -> str:
-    try:
-        frame = capture_frame(device=settings.camera_device)
-    except CameraError as exc:
-        return f"CAPTURA_FALLIDA: {exc}"
-    prompt = str(args.get("prompt") or "Describe con precisión lo que hay en esta foto.")
-    return f"Frame: {frame}\n{describe_image(frame, prompt, settings)}"
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            frame = capture_frame(dest=Path(tmp) / "camera.jpg", device=settings.camera_device)
+        except CameraError as exc:
+            return f"CAPTURA_FALLIDA: {exc}"
+        prompt = str(args.get("prompt") or "Describe con precisión lo que hay en esta foto.")
+        return describe_image(frame, prompt, settings)
 
 
 def _camera_status(_args: dict[str, Any], settings: Any) -> str:
@@ -130,45 +262,45 @@ def _camera_status(_args: dict[str, Any], settings: Any) -> str:
 
 
 def _screenshot(args: dict[str, Any], settings: Any) -> str:
-    dest = CACHE / "screen.png"
-    CACHE.mkdir(parents=True, exist_ok=True)
-    if shutil.which("spectacle"):
-        subprocess.run(["spectacle", "-b", "-n", "-o", str(dest)], timeout=12, check=False)
-    elif shutil.which("grim"):
-        subprocess.run(["grim", str(dest)], timeout=12, check=False)
-    else:
-        return "No encontré spectacle ni grim."
-    if not dest.exists():
-        return "No pude guardar la captura."
-    prompt = str(args.get("prompt") or "Resume lo que se ve en la pantalla.")
-    return describe_image(dest, prompt, settings)
+    from .screen import describe
+
+    return describe(args, settings)
 
 
 def _notify(args: dict[str, Any], settings: Any) -> str:
     title = str(args.get("title") or settings.name)
     body = str(args.get("body") or "")
     if shutil.which("notify-send"):
-        subprocess.run(["notify-send", title, body], check=False)
+        subprocess.run(["notify-send", "--", title, body], check=False)
     return "Notificación enviada."
 
 
 def _system_status(_args: dict[str, Any], _settings: Any) -> str:
-    return json.dumps({"load": os.getloadavg(), "memory": _read_mem(), "time": datetime.now().isoformat(timespec="seconds")}, ensure_ascii=False)
+    return json.dumps(
+        {
+            "load": os.getloadavg(),
+            "memory": _read_mem(),
+            "time": datetime.now().isoformat(timespec="seconds"),
+        },
+        ensure_ascii=False,
+    )
 
 
 def _set_volume(args: dict[str, Any], _settings: Any) -> str:
     percent = max(0, min(150, int(args.get("percent") or 0)))
     if not shutil.which("pactl"):
         return "No está pactl."
-    subprocess.run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{percent}%"], check=False)
+    subprocess.run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{percent}%"], check=True, timeout=5)
     return f"Volumen {percent}%"
 
 
 def _media(args: dict[str, Any], _settings: Any) -> str:
     action = str(args.get("action") or "")
+    if action not in {"play", "pause", "play-pause", "stop", "next", "previous"}:
+        raise ValueError("Acción multimedia desconocida.")
     if not shutil.which("playerctl"):
         return "Instala playerctl."
-    subprocess.run(["playerctl", action], check=False)
+    subprocess.run(["playerctl", action], check=True, timeout=5)
     return f"Media: {action}"
 
 

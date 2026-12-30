@@ -1,129 +1,193 @@
 from __future__ import annotations
 
 import argparse
+import json
+import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import asdict
 from pathlib import Path
 
-from .agent import contains_wake, reply
-from .audio.player import speak
-from .audio.recorder import record_utterance
+from .agent import reply
 from .config import load_settings
-from .core.events import AvatarState, BUS
-from .providers.stt import transcribe
+from .desktop.appearance import detect
+from .desktop.integration import GENERATED, sync
+from .providers.cli import connect
 from .ui import ipc
-from .ui.notify import toast
+
+MODES = [
+    "listen",
+    "once",
+    "text",
+    "doctor",
+    "ui",
+    "trigger",
+    "hide",
+    "show",
+    "stop-ui",
+    "cancel",
+    "preview",
+    "adapt",
+    "connect",
+    "setup-voice",
+    "ptt-start",
+    "ptt-stop",
+]
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv=None):
     parser = argparse.ArgumentParser(prog="jarvis")
-    parser.add_argument(
-        "mode",
-        nargs="?",
-        default="listen",
-        choices=["listen", "once", "text", "doctor", "ui", "trigger", "hide", "show", "stop-ui"],
-    )
-    parser.add_argument("prompt", nargs="*", help="Texto para el modo text")
-    args = parser.parse_args(argv)
-    settings = load_settings()
-    if args.mode == "doctor":
-        return _doctor(settings)
-    if args.mode == "ui":
-        from .ui.session import run_ui
-        return run_ui()
-    if args.mode == "trigger":
-        if ipc.is_running():
-            ipc.send("listen")
-            return 0
-        subprocess.Popen([sys.executable, "-m", "jarvis", "ui"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return 0
-    if args.mode == "hide":
-        return 0 if ipc.send("hide") else 1
-    if args.mode == "show":
-        return 0 if ipc.send("show") else 1
-    if args.mode == "stop-ui":
-        return 0 if ipc.send("quit") else 1
-    if args.mode == "text":
-        text = " ".join(args.prompt).strip()
-        if not text:
-            print("Uso: jarvis text abre firefox")
-            return 2
-        BUS.set_state(AvatarState.THINKING)
-        spoken = reply(text, settings, [])
-        print(spoken)
-        BUS.set_state(AvatarState.SPEAKING)
-        speak(spoken, settings)
-        BUS.set_state(AvatarState.IDLE)
-        return 0
-    if args.mode == "once":
-        if ipc.is_running():
-            ipc.send("listen")
-            return 0
-        return _turn(settings, require_wake=False, history=[])
-    history: list[dict[str, str]] = []
-    toast(settings.name, "En línea. Di Jarvis o pulsa Meta+Shift+J.")
-    print("Jarvis escuchando. Ctrl+C para salir.")
+    parser.add_argument("mode", nargs="?", default="ui", choices=MODES)
+    parser.add_argument("prompt", nargs="*")
+    parser.add_argument("--silent", action="store_true", help="Responder solo por texto")
+    args = parser.parse_intermixed_args(argv)
     try:
-        while True:
-            _turn(settings, require_wake=True, history=history)
-    except KeyboardInterrupt:
-        print("\nHasta luego.")
-        return 0
-
-
-def _turn(settings, require_wake: bool, history: list[dict[str, str]]) -> int:
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-        wav = Path(tmp.name)
-    try:
-        BUS.set_state(AvatarState.LISTENING)
-        if not require_wake:
-            toast(settings.name, "Te escucho.")
-        record_utterance(settings, wav, primed=not require_wake)
-        if wav.stat().st_size < 1000:
-            BUS.set_state(AvatarState.IDLE)
-            return 0
-        BUS.set_state(AvatarState.THINKING)
-        text = transcribe(wav, settings)
-        print(f"Tú: {text}")
-        if require_wake and not contains_wake(text, settings):
-            BUS.set_state(AvatarState.IDLE)
-            return 0
-        toast(settings.name, text)
-        BUS.set_state(AvatarState.EXECUTING)
-        spoken = reply(text, settings, history)
-        history.append({"role": "user", "content": text})
-        history.append({"role": "assistant", "content": spoken})
-        print(f"{settings.name}: {spoken}")
-        BUS.set_state(AvatarState.SPEAKING)
-        speak(spoken, settings)
-        BUS.set_state(AvatarState.IDLE)
-        return 0
+        settings = load_settings()
     except Exception as exc:
-        BUS.set_state(AvatarState.ERROR)
-        toast("Jarvis", str(exc))
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    finally:
-        wav.unlink(missing_ok=True)
-
-
-def _doctor(settings) -> int:
-    print(f"Nombre: {settings.name}")
-    print(f"Voz: {settings.tts_voice}")
-    print(f"GROQ: {'sí' if settings.groq_api_key else 'no'}")
-    print(f"GEMINI: {'sí' if settings.gemini_api_key else 'no'}")
-    print(f"UI running: {'sí' if ipc.is_running() else 'no'}")
+        print(f"Revisa config.yaml y .env ({type(exc).__name__}).", file=sys.stderr)
+        return 2
+    if args.silent:
+        settings.tts_engine = "off"
+    arg = " ".join(args.prompt).strip()
     try:
-        import PySide6  # noqa: F401
-        print("PySide6: sí")
-    except ImportError:
-        print("PySide6: no  (sudo pacman -S pyside6)")
+        if args.mode == "doctor":
+            return doctor(settings)
+        if args.mode == "connect":
+            return connect(arg)
+        if args.mode == "setup-voice":
+            from .providers.local import setup
+
+            print(setup(settings))
+            return 0
+        if args.mode == "adapt":
+            if arg not in ("", "preview", "apply", "remove"):
+                parser.error("Usa jarvis adapt [preview|apply|remove]")
+            profile = detect(settings)
+            print(
+                json.dumps(
+                    {
+                        "perfil": asdict(profile),
+                        "directorio": str(GENERATED),
+                        "cambios": sync(profile, arg or "preview"),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        if args.mode in {"ui", "preview", "listen"}:
+            initial = "trigger" if args.mode == "ui" and arg == "trigger" else args.mode
+            if initial != "preview" and ipc.send(
+                {"listen": "wake", "trigger": "trigger"}.get(initial, "show")
+            ):
+                return 0
+            from .ui.session import run_ui
+
+            return run_ui(initial, settings)
+        if args.mode == "trigger":
+            if not ipc.send("trigger"):
+                # Start without blocking the compositor shortcut, preserving the first activation.
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        *(["-I"] if sys.flags.isolated else []),
+                        "-m",
+                        "jarvis",
+                        "ui",
+                        "trigger",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            return 0
+        if args.mode in {"hide", "show", "stop-ui", "cancel", "ptt-start", "ptt-stop"}:
+            return 0 if ipc.send("quit" if args.mode == "stop-ui" else args.mode) else 1
+        if args.mode == "once":
+            if ipc.send("once"):
+                return 0
+            from .audio import record_utterance
+            from .providers.stt import transcribe
+
+            with tempfile.TemporaryDirectory() as tmp:
+                path = record_utterance(settings, Path(tmp) / "voice.wav", primed=True)
+                if not path.stat().st_size:
+                    print("No detecté voz.")
+                    return 1
+                arg = transcribe(path, settings)
+        if not arg:
+            parser.error("Falta una instrucción.")
+        spoken = reply(arg, settings, [])
+        print(spoken)
+        if settings.tts_engine != "off":
+            from .audio import speak
+
+            try:
+                speak(spoken, settings)
+            except Exception as exc:
+                print(f"Audio no disponible ({type(exc).__name__}).", file=sys.stderr)
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"Jarvis: {exc}", file=sys.stderr)
+        return 1
+
+
+def doctor(settings):
+    from .desktop.session import desktop, monitors
     from .vision.camera import probe
-    info = probe()
-    print(f"ffmpeg: {'sí' if info['ffmpeg'] else 'no'}")
-    if info["devices"]:
-        for cam in info["devices"]:
-            print(f"  camera {cam['path']}  {cam['name']}")
-    print("OK")
+
+    print("Sesión:", desktop(), "· UI:", "activa" if ipc.is_running() else "apagada")
+    print("LLM:", ", ".join(settings.llm_order))
+    print("STT:", ", ".join(settings.stt_order), "· voz:", settings.tts_engine)
+    print("Visión:", ", ".join(settings.vision_order))
+    print(
+        "Claves presentes:",
+        ", ".join(k[:-8] for k, v in vars(settings).items() if k.endswith("_api_key") and v) or "ninguna",
+    )
+    print(
+        "Vosk:",
+        "instalado"
+        if (Path(settings.vosk_model).expanduser() / "am/final.mdl").is_file()
+        else "usa jarvis setup-voice",
+    )
+    if settings.openrouter_llm_model == "openrouter/auto":
+        print(
+            "Aviso: tu configuración conserva openrouter/auto. Para el enrutador gratuito usa openrouter/free."
+        )
+    try:
+        for m in monitors():
+            print("Pantalla:", m)
+    except Exception as exc:
+        print("Geometría sin verificar:", exc)
+    print("Archivos de estilo:", ", ".join(detect(settings).sources) or "perfil predeterminado")
+    for name in (
+        "hyprctl",
+        "grim",
+        "kdotool",
+        "kscreen-doctor",
+        "spectacle",
+        "ydotool",
+        "wtype",
+        "code",
+        "codex",
+        "grok",
+        "claude",
+        "espeak-ng",
+        "ffmpeg",
+        "ollama",
+    ):
+        print(f"{name}: {shutil.which(name) or 'ausente'}")
+    for name in ("PySide6.QtWidgets", "moderngl", "sounddevice", "vosk", "gi.repository.Atspi"):
+        try:
+            if name == "gi.repository.Atspi":
+                import gi
+
+                gi.require_version("Atspi", "2.0")
+            __import__(name)
+            print(f"{name}: disponible")
+        except (ImportError, OSError, ValueError):
+            print(f"{name}: ausente")
+    print("Cámaras:", len(probe()["devices"]))
     return 0

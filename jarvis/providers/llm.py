@@ -18,39 +18,83 @@ class ProviderError(RuntimeError):
     pass
 
 
+BASES = {
+    "groq": "https://api.groq.com/openai/v1",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "openai": "https://api.openai.com/v1",
+    "xai": "https://api.grok.com/v1",
+    "ollama": "http://127.0.0.1:11434/v1",
+}
+
+
 def complete(messages: list[dict[str, str]], settings: Settings) -> dict[str, Any]:
-    errors: list[str] = []
+    from .cli import plan
+
+    errors = []
     for name in settings.llm_order:
         try:
-            if name == "gemini":
-                return _gemini(messages, settings)
-            if name == "groq":
-                return _openai_compatible(
+            if name in {"codex", "grok-cli"}:
+                result = plan(name, messages, _tool_schemas())
+            elif name == "gemini":
+                result = _gemini(messages, settings)
+            elif name == "anthropic":
+                result = _anthropic(messages, settings)
+            elif name in BASES:
+                key = "ollama" if name == "ollama" else getattr(settings, f"{name}_api_key")
+                result = _openai_compatible(
                     messages,
                     settings,
-                    base="https://api.groq.com/openai/v1",
-                    key=settings.groq_api_key,
-                    model=settings.groq_llm_model,
+                    base=BASES[name],
+                    key=key,
+                    model=getattr(settings, f"{name}_llm_model"),
                 )
-            if name == "nvidia":
-                return _openai_compatible(
-                    messages,
-                    settings,
-                    base="https://integrate.api.nvidia.com/v1",
-                    key=settings.nvidia_api_key,
-                    model=settings.nvidia_llm_model,
-                )
-            if name == "openrouter":
-                return _openai_compatible(
-                    messages,
-                    settings,
-                    base="https://openrouter.ai/api/v1",
-                    key=settings.openrouter_api_key,
-                    model=settings.openrouter_llm_model,
-                )
-        except Exception as exc:
+            else:
+                raise ProviderError("proveedor desconocido")
+            calls = result.get("tools", [])
+            if not isinstance(calls, list) or not isinstance(result.get("text", ""), str):
+                raise ValueError()
+            for call in calls:
+                if not isinstance(call.get("name"), str) or not isinstance(call.get("arguments"), dict):
+                    raise ValueError()
+            if not calls and not result.get("text", "").strip():
+                raise ProviderError("respuesta vacía")
+            return {**result, "provider": name}
+        except ProviderError as exc:
             errors.append(f"{name}: {exc}")
-    raise ProviderError("LLM falló en todos los proveedores. " + " | ".join(errors))
+        except httpx.HTTPStatusError as exc:
+            errors.append(f"{name}: HTTP {exc.response.status_code}")
+        except Exception as exc:
+            errors.append(f"{name}: {type(exc).__name__}")
+    raise ProviderError("No hay modelo disponible. " + " | ".join(errors))
+
+
+def _anthropic(messages, settings):
+    if not settings.anthropic_api_key:
+        raise ProviderError("Falta ANTHROPIC_API_KEY")
+    functions = [t["function"] for t in _tool_schemas()]
+    payload = {
+        "model": settings.anthropic_llm_model,
+        "max_tokens": 4096,
+        "system": messages[0]["content"],
+        "messages": [m for m in messages if m["role"] != "system"],
+        "tools": [
+            {"name": f["name"], "description": f["description"], "input_schema": f["parameters"]}
+            for f in functions
+        ],
+    }
+    response = httpx.post(
+        "https://api.anthropic.com/v1/messages",
+        json=payload,
+        timeout=90,
+        headers={"x-api-key": settings.anthropic_api_key, "anthropic-version": "2023-06-01"},
+    )
+    response.raise_for_status()
+    blocks = response.json()["content"]
+    return {
+        "text": " ".join(b["text"] for b in blocks if b["type"] == "text"),
+        "tools": [{"name": b["name"], "arguments": b["input"]} for b in blocks if b["type"] == "tool_use"],
+    }
 
 
 def _openai_compatible(messages, settings, *, base, key, model):
@@ -58,7 +102,6 @@ def _openai_compatible(messages, settings, *, base, key, model):
         raise ProviderError("Falta API key")
     payload = {
         "model": model,
-        "temperature": 0.3,
         "messages": messages,
         "tools": _tool_schemas(),
         "tool_choice": "auto",
@@ -77,8 +120,8 @@ def _openai_compatible(messages, settings, *, base, key, model):
         args = fn.get("arguments") or "{}"
         try:
             parsed_args = json.loads(args)
-        except json.JSONDecodeError:
-            parsed_args = {}
+        except json.JSONDecodeError as exc:
+            raise ProviderError("argumentos de herramienta inválidos") from exc
         parsed.append({"name": fn.get("name"), "arguments": parsed_args})
     return {"text": (choice.get("content") or "").strip(), "tools": parsed}
 
@@ -100,10 +143,9 @@ def _gemini(messages, settings):
         "tools": [_gemini_tools()],
     }
     url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{settings.gemini_llm_model}:generateContent?key={settings.gemini_api_key}"
+        f"https://generativelanguage.googleapis.com/v1beta/models/{settings.gemini_llm_model}:generateContent"
     )
-    response = httpx.post(url, json=payload, timeout=90)
+    response = httpx.post(url, json=payload, headers={"x-goog-api-key": settings.gemini_api_key}, timeout=90)
     response.raise_for_status()
     body = response.json()
     parts = (((body.get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []

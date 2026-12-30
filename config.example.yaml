@@ -1,53 +1,65 @@
 assistant:
   name: Jarvis
   language: es
+  max_steps: 10
   wake_words:
     - jarvis
     - yarbis
     - jarbis
     - harvis
+    - yarvis
+    - jarvi
+    - jar bis
   personality: >
-    Eres J.A.R.V.I.S., el asistente de Juan en su escritorio Linux con KDE Plasma.
+    Eres J.A.R.V.I.S., el asistente de Juan en su escritorio Linux.
     Hablas español de Colombia, breve, preciso y con un toque seco de ironía.
     Nunca inventes que ejecutaste una acción: solo confírmala si la herramienta
     devolvió éxito. Si no puedes hacer algo, dilo en una frase.
 
+visual:
+  side: auto     # auto, left, right
+  hide_after: 12 # segundos, 0 mantiene visible
+  reduced_motion: false
+
 audio:
+  wake_enabled: false  # requiere un modelo Vosk local
+  wake_transcriber: local  # providers usa STT configurado solo tras detectar el nombre
+  vosk_model: ~/.local/share/jarvis-linux/vosk-model-small-es-0.42
   sample_rate: 16000
   channels: 1
   max_utterance_seconds: 12
   silence_seconds: 1.1
   energy_threshold: 0.012
 
-hotkey:
-  enabled: true
-  combination: <cmd>+<shift>+j
-
 camera:
   enabled: true
   device: auto
-
-permissions:
-  auto_confirm: []
 
 memory:
   enabled: true
 
 tts:
+  engine: edge  # edge, espeak o off
   voice: es-CO-GonzaloNeural
   rate: +8%
   volume: +0%
 
 providers:
-  stt_order: [groq, gemini]
-  llm_order: [gemini, groq, nvidia, openrouter]
-  vision_order: [gemini]
+  stt_order: [vosk, groq, gemini]
+  # También disponibles bajo elección explícita: ollama, codex, grok-cli, openai, anthropic, xai
+  llm_order: [openrouter, groq, gemini, nvidia]
+  vision_order: [openrouter, gemini, groq]
   groq_stt_model: whisper-large-v3-turbo
   groq_llm_model: openai/gpt-oss-120b
   gemini_llm_model: gemini-2.5-flash
   gemini_vision_model: gemini-2.5-flash
   nvidia_llm_model: z-ai/glm-5.3-flash
-  openrouter_llm_model: openrouter/auto
+  openrouter_llm_model: openrouter/free
+  openrouter_vision_model: openrouter/free
+  openai_llm_model: gpt-5-mini
+  anthropic_llm_model: claude-sonnet-4-6
+  xai_llm_model: grok-4.3
+  ollama_llm_model: qwen3:8b
 
 safety:
   allow_shell: true
@@ -67,16 +79,12 @@ safety:
     - pactl
     - playerctl
     - brightnessctl
-    - loginctl
-    - systemctl
-    - hyprctl
-    - qdbus
-    - wmctrl
-    - xdotool
-    - ydotool
-    - kde-open
-    - gio
-    - pkill
+    - kitty
+    - alacritty
+    - thunar
+    - brave
+    - zen-browser
+    - rofi
   forbidden_patterns:
     - rm -rf
     - mkfs

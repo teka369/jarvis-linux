@@ -1,5 +1,5 @@
-from .registry import ToolRegistry
 from .builtins import all_tools
+from .registry import ToolRegistry
 
 _registry: ToolRegistry | None = None
 
@@ -13,7 +13,7 @@ def get_registry() -> ToolRegistry:
 
 
 def execute_tool(name: str, arguments: dict, settings) -> str:
-    from ..core.events import AvatarState, BUS
+    from ..core.events import BUS, AvatarState
 
     visual = {
         "web_search": AvatarState.SEARCHING,

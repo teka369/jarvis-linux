@@ -2,276 +2,511 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
+import subprocess
+import threading
+import time
 from pathlib import Path
 
-from ..core.events import AvatarState, BUS
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPen,
+    QRadialGradient,
+)
+from PySide6.QtWidgets import QApplication, QInputDialog, QMenu, QWidget
+
+from ..core.events import BUS
+from ..core.events import AvatarState as State
+from ..core.log import log
+from ..desktop.appearance import detect
+from ..desktop.integration import TITLE, place
+from ..providers.cli import CLIENTS, client_env
 from .avatar.engine import AvatarEngine
-from .avatar.humanoid import HumanoidRig
-from .qtboot import ensure_pyside
+from .avatar.worker import Renderer
 
 POS_FILE = Path.home() / ".config" / "jarvis-linux" / "avatar.json"
-MIN_SIZE = 160
-MAX_SIZE = 560
+LABEL = {
+    State.IDLE: "En espera",
+    State.LISTENING: "Te escucho",
+    State.THINKING: "Pensando",
+    State.EXECUTING: "Trabajando",
+    State.SEARCHING: "Buscando",
+    State.SPEAKING: "Hablando",
+    State.ERROR: "Revisar",
+    State.HIDDEN: "",
+}
+NO_PEN, NO_BRUSH = Qt.PenStyle.NoPen, Qt.BrushStyle.NoBrush
 
 
-def load_geom() -> dict:
-    if POS_FILE.exists():
-        try:
-            return json.loads(POS_FILE.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            pass
-    return {"x": 80, "y": 80, "size": 320, "opacity": 0.97, "style": "galaxy", "pin": True}
+def alpha(color, opacity):
+    c = QColor(color)
+    c.setAlpha(max(0, min(255, int(opacity))))
+    return c
 
 
-def save_geom(data: dict) -> None:
-    POS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    POS_FILE.write_text(json.dumps(data), encoding="utf-8")
+def settings_file():
+    try:
+        value = json.loads(POS_FILE.read_text())
+        if isinstance(value, dict):
+            return value
+    except (OSError, ValueError):
+        pass
+    return {}
 
 
-def run_overlay(on_listen, on_quit):
-    if not ensure_pyside():
-        print("Falta PySide6 visible para el venv.")
-        return 2
-    from PySide6.QtCore import Qt, QTimer, QPoint
-    from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QRadialGradient, QPainterPath, QRegion
-    from PySide6.QtWidgets import QApplication, QWidget, QMenu
+class Overlay(QWidget):
+    appearance_ready = Signal(object)
+    wake_up = Signal()
 
-    geom = load_geom()
-    engine = AvatarEngine()
+    def __init__(self, settings, listen, send, quit_app, cancel, toggle_wake):
+        super().__init__(
+            None,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus,
+        )
+        self.setWindowTitle(TITLE)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setMouseTracking(True)
+        self.setAccessibleName("Jarvis · Asistente de escritorio")
+        self.settings, self.listen, self.send, self.quit_app = settings, listen, send, quit_app
+        self.cancel, self.toggle_wake = cancel, toggle_wake
+        self.profile = detect(settings)
+        self.default_order = settings.llm_order.copy()
+        self.reset_history = lambda: None
+        self.demo = False
+        prefs = settings_file()
+        self.pinned = bool(prefs.get("pin", True))
+        self.galaxy = prefs.get("renderer") == "galaxy"
+        self.width_hint = int(prefs.get("size", 332))
+        self.engine = AvatarEngine(92)
+        self.renderer = Renderer()
+        self._last = None
+        self._changed = self._shown = self._time = time.monotonic()
+        self._energy = self._phase = 0.0
+        self._over = ""
+        self._blocked = False
+        self._manual = False
+        self._placing = False
+        self._dialog = False
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(32)
+        self.appearance_ready.connect(self.apply_profile)
+        self.wake_up.connect(self.summon)
+        self.position()
+        self.setToolTip("Micrófono · Clic derecho para opciones · Rueda para ajustar tamaño")
 
-    class Core(QWidget):
-        def __init__(self) -> None:
-            flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Window
-            super().__init__(None, flags)
-            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-            size = max(MIN_SIZE, min(MAX_SIZE, int(geom.get("size") or 320)))
-            self.setMinimumSize(size, size)
-            self.setMaximumSize(size, size)
-            self.resize(size, size)
-            self.move(int(geom.get("x") or 80), int(geom.get("y") or 80))
-            self.setWindowOpacity(float(geom.get("opacity") or 0.97))
-            self.setMouseTracking(True)
-            self._drag: QPoint | None = None
-            self._style = str(geom.get("style") or "galaxy")
-            self._pin = bool(geom.get("pin", True))
-            self._rig = HumanoidRig()
-            timer = QTimer(self)
-            timer.timeout.connect(self._tick)
-            timer.start(28)
-            self._apply_pin()
+    def save(self):
+        POS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        POS_FILE.write_text(
+            json.dumps(
+                {"pin": self.pinned, "size": self.width_hint, "renderer": "galaxy" if self.galaxy else "3d"}
+            )
+        )
 
-        def _persist(self) -> None:
-            save_geom({"x": self.x(), "y": self.y(), "size": self.width(), "opacity": self.windowOpacity(), "style": self._style, "pin": self._pin})
+    def apply_profile(self, profile):
+        if self.profile != profile:
+            self.profile = profile
+            self.position()
 
-        def _tick(self) -> None:
-            if BUS.state == AvatarState.HIDDEN:
-                self.hide()
-                return
-            if not self.isVisible():
-                self.show()
-            dt = 0.045 if BUS.state == AvatarState.IDLE else 0.028
-            engine.tick(BUS.state, BUS.energy, dt)
-            self._rig.tick(BUS.state, BUS.energy, dt)
-            self.update()
+    def position(self):
+        screen = self.screen() or QApplication.primaryScreen()
+        area = screen.availableGeometry()
+        self.width_hint = min(max(self.width_hint, 260), math.floor(area.height() * 0.77), 510, area.width())
+        self.setFixedSize(self.width_hint, round(self.width_hint * 1.2))
+        p = self.profile
+        gap = p.gap
+        # Qt already subtracts compositor work areas where available.
+        if p.side == p.bar and area == screen.geometry():
+            gap += p.thickness
+        x = area.x() + gap if p.side == "left" else area.right() - self.width() - gap + 1
+        y = area.y() + (area.height() - self.height()) // 2
+        self.move(x, y)
+        if not self.isVisible() or self._placing:
+            return
+        self._placing = True
 
-        def _apply_size(self, new: int) -> None:
-            new = max(MIN_SIZE, min(MAX_SIZE, int(new)))
-            cx, cy = self.x() + self.width() // 2, self.y() + self.height() // 2
-            self.setMinimumSize(new, new)
-            self.setMaximumSize(new, new)
-            self.resize(new, new)
-            self.move(max(0, cx - new // 2), max(0, cy - new // 2))
-            self._persist()
+        def anchor():
+            try:
+                place(p, x, y, self.pinned)
+            except Exception as exc:
+                log("PLACEMENT", kind=type(exc).__name__)
+            finally:
+                self._placing = False
 
-        def wheelEvent(self, event) -> None:
-            self._apply_size(self.width() + (28 if event.angleDelta().y() > 0 else -28))
+        threading.Thread(target=anchor, daemon=True).start()
 
-        def resizeEvent(self, event) -> None:
-            if self._style == "humanoid":
-                self.clearMask()
-            else:
-                self.setMask(QRegion(0, 0, self.width(), self.height(), QRegion.RegionType.Ellipse))
-            super().resizeEvent(event)
-
-        def _set_style(self, style: str) -> None:
-            self._style = style
-            if style == "humanoid":
-                self.clearMask()
-            else:
-                self.setMask(QRegion(0, 0, self.width(), self.height(), QRegion.RegionType.Ellipse))
-            self._persist()
-            self.update()
-
-        def _toggle_pin(self) -> None:
-            self._pin = not self._pin
-            self._apply_pin()
-            self._persist()
-
-        def _apply_pin(self) -> None:
-            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-            self.setWindowFlag(Qt.WindowType.Tool, self._pin)
+    def summon(self):
+        self._manual = False
+        if BUS.state == State.HIDDEN:
+            BUS.set_state(State.IDLE)
+        self._changed = time.monotonic()
+        if not self._blocked and not self.isVisible():
+            self._shown = self._changed
             self.show()
+            QTimer.singleShot(180, self.position)
 
-        def paintEvent(self, _event) -> None:
-            painter = QPainter(self)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            w, h = self.width(), self.height()
-            painter.fillRect(0, 0, w, h, QColor(2, 4, 12, 18))
-            if self._style == "humanoid":
-                self._paint_humanoid(painter, w, h)
-                painter.end()
-                return
-            cx, cy = w / 2, h / 2
-            scale = w / 320
-            color = engine.palette(BUS.state)
-            pulse = engine.pulse
-            veil = QRadialGradient(cx, cy, w * 0.52)
-            veil.setColorAt(0.0, QColor(6, 10, 28, int(90 + pulse * 40)))
-            veil.setColorAt(0.55, QColor(4, 8, 22, 40))
-            veil.setColorAt(1.0, QColor(0, 0, 0, 0))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(veil))
-            painter.drawEllipse(2, 2, w - 4, h - 4)
-            for s in engine.stars:
-                tw = 80 + int((math.sin(s.twinkle) + 1) * 70)
-                painter.setBrush(QColor(190, 220, 255, tw))
-                painter.drawEllipse(int(s.x * w), int(s.y * h), max(1, int(s.size)), max(1, int(s.size)))
-            for arm in range(4):
-                path = QPainterPath()
-                for i in range(36):
-                    t = i / 35
-                    ang = engine.phase * 0.55 + arm * math.tau / 4 + t * 3.4
-                    rad = (22 + t * 108) * scale * (1 + pulse * 0.12)
-                    px = cx + math.cos(ang) * rad
-                    py = cy + math.sin(ang) * rad * 0.72
-                    if i == 0:
-                        path.moveTo(px, py)
-                    else:
-                        path.lineTo(px, py)
-                pen = QPen(QColor(color[0], color[1], color[2], 28 + arm * 10))
-                pen.setWidthF(1.15 * scale)
-                painter.setPen(pen)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawPath(path)
-            for i, (rx, ry, rot) in enumerate(((0.20, 0.11, 18), (0.29, 0.16, -27), (0.38, 0.20, 41))):
-                painter.save()
-                painter.translate(cx, cy)
-                painter.rotate(rot + engine.phase * (8 + i * 6))
-                pen = QPen(QColor(color[0], color[1], color[2], 55 + i * 18))
-                pen.setWidthF(1.05)
-                painter.setPen(pen)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                grow = 1 + pulse * 0.14
-                painter.drawEllipse(int(-w * rx * grow), int(-h * ry * grow), int(w * rx * 2 * grow), int(h * ry * 2 * grow))
-                painter.restore()
-            painter.setPen(Qt.PenStyle.NoPen)
-            for p in engine.particles:
-                ang = p.angle + p.arm * 0.7
-                rad = p.radius * scale * (1 + pulse * 0.08)
-                x = cx + math.cos(ang) * rad
-                y = cy + math.sin(ang) * rad * (0.58 + 0.18 * p.z)
-                alpha = int((70 + pulse * 140) * p.z)
-                painter.setBrush(QColor(color[0], color[1], min(255, color[2] + 20), min(255, alpha)))
-                s = p.size * scale * (0.7 + pulse + p.z * 0.4)
-                painter.drawEllipse(int(x), int(y), max(1, int(s)), max(1, int(s)))
-            halo = QRadialGradient(cx, cy, w * 0.22 * (1 + pulse * 0.35))
-            halo.setColorAt(0.0, QColor(255, 255, 255, 210))
-            halo.setColorAt(0.18, QColor(color[0], color[1], color[2], 200))
-            halo.setColorAt(0.45, QColor(color[0], 80, 220, 70))
-            halo.setColorAt(1.0, QColor(color[0], color[1], color[2], 0))
-            painter.setBrush(QBrush(halo))
-            cr = w * 0.11 * (1 + pulse * 0.55)
-            painter.drawEllipse(int(cx - cr), int(cy - cr), int(cr * 2), int(cr * 2))
-            if BUS.state in {AvatarState.SPEAKING, AvatarState.LISTENING}:
-                path = QPainterPath()
-                segs = 64
-                base = w * 0.16 * (1 + pulse * 0.25)
-                for i in range(segs + 1):
-                    ang = engine.phase * 1.7 + i / segs * math.tau
-                    amp = base + math.sin(ang * 6 + engine.phase * 10) * (5 + BUS.energy * 18) * scale
-                    px = cx + math.cos(ang) * amp
-                    py = cy + math.sin(ang) * amp * 0.88
-                    if i == 0:
-                        path.moveTo(px, py)
-                    else:
-                        path.lineTo(px, py)
-                pen = QPen(QColor(210, 240, 255, 190))
-                pen.setWidthF(1.5)
-                painter.setPen(pen)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawPath(path)
+    def conceal(self):
+        self._manual = True
+        self.hide()
+
+    def suspend(self, blocked):
+        self._blocked = blocked
+        if blocked:
+            self.hide()
+        elif not self._manual:
+            self.summon()
+
+    def colors(self):
+        p = self.profile
+        surface = QColor(p.surface)
+        dark = surface.lightnessF() < 0.53
+        ink = QColor("#f4f9ff" if dark else "#121c28")
+        accent = QColor("#ff8b81" if BUS.state == State.ERROR else p.accent)
+        if abs(accent.lightnessF() - surface.lightnessF()) < 0.225:
+            accent = accent.lighter(170) if dark else accent.darker(165)
+            if abs(accent.lightnessF() - surface.lightnessF()) < 0.18:
+                accent = QColor("#66ebde" if dark else "#096579")
+        return surface, ink, accent
+
+    def tick(self):
+        now = time.monotonic()
+        state = BUS.state
+        if state != self._last:
+            self._last, self._changed = state, now
+        dt = min(0.15, now - self._time)
+        self._time = now
+        if state == State.HIDDEN or self._blocked or self._manual or self._dialog:
+            self.timer.setInterval(110)
+            return
+        if (
+            state in (State.IDLE, State.ERROR)
+            and self.settings.hide_after
+            and now - self._changed > self.settings.hide_after
+        ):
+            self.hide()
+            self.timer.setInterval(140)
+            return
+        if not self.isVisible():
+            self.summon()
+        interval = 60 if state == State.IDLE else 33
+        self.timer.setInterval(max(interval, 85) if self.renderer.software else interval)
+        self._energy += (BUS.energy - self._energy) * min(1.0, dt * 11)
+        self._phase += dt
+        if self.profile.motion:
+            self.engine.tick(state, self._energy, dt)
+        if not self.galaxy:
+            _, _, accent = self.colors()
+            self.renderer.submit(
+                self._phase if self.profile.motion else 0,
+                state,
+                round(self._energy, 2) if self.profile.motion else 0,
+                accent.getRgbF()[:3],
+                self.profile.side,
+                self.profile.motion,
+            )
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        try:
+            painter.setRenderHints(
+                QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
+            )
+            scale = self.width() / 330
+            painter.scale(scale, scale)
+            progress = min(1.0, (time.monotonic() - self._shown) / 0.34) if self.profile.motion else 1.0
+            entry = (1 - progress) ** 3
+            painter.setOpacity(1 - entry)
+            painter.translate(entry * (24 if self.profile.side == "right" else -24), 14 * entry)
+            bg, ink, accent = self.colors()
+            t = self._phase if self.profile.motion else 0
+            self.portrait(painter, t, accent)
+            self.dock(painter, t, bg, ink, accent)
+        finally:
             painter.end()
 
-        def _paint_humanoid(self, painter, w: int, h: int) -> None:
-            color = engine.palette(BUS.state)
-            pose = self._rig.pose(BUS.state, BUS.energy)
-            pulse = engine.pulse
+    def portrait(self, p, t, accent):
+        p.setPen(NO_PEN)
+        aura = QRadialGradient(165, 147, 151)
+        aura.setColorAt(0, alpha(accent, 80))
+        aura.setColorAt(0.65, alpha(accent, 31))
+        aura.setColorAt(1, alpha(accent, 0))
+        p.setBrush(aura)
+        p.drawEllipse(QPointF(165, 147), 151, 151)
+        for star in self.engine.stars:
+            x, y = 26 + star.x * 278, 28 + star.y * 231
+            p.setBrush(alpha(accent, 100 + 65 * math.sin(star.twinkle)))
+            p.drawEllipse(QPointF(x, y), star.size * 0.72, star.size * 0.72)
+        for i in range(3):
+            w = 108 + 38 * i + 6 * math.sin(t + i)
+            h = 16 + i * 6
+            r = QRectF(165 - w / 2, 272 - h / 2, w, h)
+            p.setBrush(NO_BRUSH)
+            p.setPen(QPen(alpha(accent, 110 - 30 * i), 1.2))
+            p.drawEllipse(r)
+            p.setPen(QPen(alpha(accent, 215 - 22 * i), 1.8))
+            p.drawArc(r, int((t * 80 + 135 * i) * 16), 61 * 16)
+        light = QRadialGradient(165, 268, 50)
+        light.setColorAt(0, alpha(accent, 190))
+        light.setColorAt(1, alpha(accent, 0))
+        p.setBrush(light)
+        p.setPen(NO_PEN)
+        p.save()
+        p.translate(0, 213.8)
+        p.scale(1, 0.20)
+        p.drawEllipse(QPointF(165, 268), 49, 48)
+        p.restore()
+        if self.renderer.frame and not self.galaxy:
+            pixels, size = self.renderer.frame
+            frame = QImage(pixels, size, size, QImage.Format.Format_RGBA8888)
+            p.drawImage(QRectF(-1, -21, 332, 332), frame)
+        else:
+            for dot in self.engine.particles:
+                a = dot.angle + dot.arm * 1.5
+                r = dot.radius * (1 + self._energy * 0.14)
+                p.setBrush(alpha(accent, dot.z * 230))
+                p.drawEllipse(
+                    QPointF(165 + r * math.cos(a), 140 + r * math.sin(a) * 0.78), dot.size, dot.size
+                )
+            for i in range(3):
+                p.save()
+                p.translate(165, 140)
+                p.rotate(t * 25 + i * 60)
+                p.setPen(QPen(alpha(accent, 182), 1.1))
+                p.setBrush(NO_BRUSH)
+                p.drawEllipse(QPointF(0, 0), 105, 42)
+                p.restore()
+            orb = QRadialGradient(165, 140, 67)
+            for stop, color in [(0, QColor("white")), (0.23, accent), (1, alpha(accent, 0))]:
+                orb.setColorAt(stop, color)
+            p.setBrush(orb)
+            p.drawEllipse(QPointF(165, 140), 68, 68)
 
-            def xy(key):
-                j = pose[key]
-                return int(j.x * w), int(j.y * h)
+    def dock(self, p, t, bg, ink, accent):
+        def text(x, y, w, h, s, size, weight, color, align=Qt.AlignmentFlag.AlignLeft):
+            f = QFont(self.profile.font)
+            f.setPixelSize(size)
+            f.setWeight(weight)
+            p.setFont(f)
+            p.setPen(color)
+            p.drawText(
+                QRectF(x, y, w, h),
+                align | Qt.AlignmentFlag.AlignVCenter,
+                p.fontMetrics().elidedText(s, Qt.TextElideMode.ElideRight, int(w)),
+            )
 
-            def bone(a, b, width=3.0):
-                pen = QPen(QColor(color[0], color[1], color[2], 200))
-                pen.setWidthF(width)
-                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-                painter.setPen(pen)
-                x1, y1 = xy(a)
-                x2, y2 = xy(b)
-                painter.drawLine(x1, y1, x2, y2)
+        radius = self.profile.radius
+        p.setPen(NO_PEN)
+        for i in range(8, 0, -1):
+            p.setBrush(QColor(0, 5, 15, 6 + i))
+            p.drawRoundedRect(QRectF(13 - i, 294 - i * 0.3, 304 + i * 2, 88 + i), radius + i, radius + i)
+        tint = QLinearGradient(12, 290, 312, 385)
+        tint.setColorAt(0, alpha(bg, 252))
+        tint.setColorAt(1, alpha(bg, 242))
+        p.setBrush(tint)
+        p.setPen(QPen(alpha(accent, 105), 1))
+        p.drawRoundedRect(QRectF(13, 291, 304, 90), radius, radius)
+        p.setPen(NO_PEN)
+        p.setBrush(accent)
+        p.drawEllipse(QPointF(34, 313), 3.3, 3.3)
+        text(44, 301, 130, 23, "J A R V I S", 12, QFont.Weight.Bold, ink)
+        label = "Por voz" if BUS.state == State.IDLE and BUS.wake_active else LABEL[BUS.state]
+        text(147, 301, 104, 23, label, 12, QFont.Weight.Medium, accent, Qt.AlignmentFlag.AlignRight)
+        p.setPen(QPen(alpha(ink, 38), 0.8))
+        p.drawLine(QPointF(29, 332), QPointF(300, 332))
+        p.setPen(NO_PEN)
+        for i in range(3):
+            p.setBrush(ink if self._over == "menu" else alpha(ink, 158))
+            p.drawEllipse(QPointF(277 + 6 * i, 313), 1.65, 1.65)
+        if BUS.state == State.LISTENING:
+            p.setPen(QPen(accent, 2.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for j in range(35):
+                h = 1.2 + (0.08 + self._energy) * abs(math.sin(t * 4 + j * 0.45) * math.cos(j * 0.17)) * 13
+                p.drawLine(QPointF(32 + 4.6 * j, 356 - h), QPointF(32 + 4.6 * j, 356 + h))
+        else:
+            caption = " ".join(BUS.caption.split()) or "¿En qué te ayudo?"
+            text(30, 340, 172, 32, caption, 13, QFont.Weight.Medium, ink)
+        p.setBrush(alpha(ink, 35 if self._over == "text" else 16))
+        p.setPen(NO_PEN)
+        p.drawRoundedRect(QRectF(209, 340, 39, 32), 11, 11)
+        p.setPen(QPen(ink, 1.35))
+        p.setBrush(NO_BRUSH)
+        p.drawRoundedRect(QRectF(220, 350, 17, 12), 2, 2)
+        for i in range(4):
+            for j in range(2):
+                p.drawPoint(QPointF(223 + i * 3.7, 353 + j * 2.7))
+        p.drawLine(QPointF(225, 359), QPointF(232, 359))
+        p.setPen(NO_PEN)
+        p.setBrush(accent.lighter(113) if self._over == "mic" else accent)
+        p.drawRoundedRect(QRectF(256, 340, 45, 32), 11, 11)
+        contrast = QColor("#091521" if accent.lightnessF() > 0.48 else "#ffffff")
+        if BUS.state in (State.IDLE, State.ERROR, State.HIDDEN):
+            p.setPen(QPen(contrast, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(NO_BRUSH)
+            p.drawRoundedRect(QRectF(275.5, 347.4, 6, 11), 3, 3)
+            p.drawArc(QRectF(272.3, 349, 12.4, 12.4), 180 * 16, 180 * 16)
+            p.drawLine(QPointF(278.5, 362), QPointF(278.5, 365))
+        else:
+            p.setBrush(contrast)
+            p.drawRoundedRect(QRectF(273, 350.5, 11, 11), 3, 3)
 
-            for a, b in (("l_ft", "l_kn"), ("l_kn", "l_hip"), ("r_ft", "r_kn"), ("r_kn", "r_hip"), ("l_hip", "r_hip"), ("hip", "chest"), ("chest", "neck"), ("neck", "head"), ("chest", "l_sh"), ("chest", "r_sh"), ("l_sh", "l_el"), ("l_el", "l_h"), ("r_sh", "r_el"), ("r_el", "r_h")):
-                bone(a, b)
-            hx, hy = xy("head")
-            hr = int(w * 0.078)
-            painter.setBrush(QColor(color[0], color[1], color[2], 160))
-            painter.setPen(QPen(QColor(200, 230, 255, 180), 1.3))
-            painter.drawEllipse(hx - hr, hy - hr, hr * 2, hr * 2)
-            painter.setBrush(QColor(230, 250, 255, 230))
-            painter.setPen(Qt.PenStyle.NoPen)
-            eh = max(1, int(hr * 0.16 * self._rig.blink))
-            painter.drawEllipse(hx - int(hr * 0.32) - 2, hy - eh, 4, eh * 2)
-            painter.drawEllipse(hx + int(hr * 0.32) - 2, hy - eh, 4, eh * 2)
-            mh = max(1, int(hr * 0.16 * self._rig.mouth(BUS.state, BUS.energy)))
-            painter.drawRoundedRect(hx - 8, hy + int(hr * 0.28), 16, mh, 3, 3)
-            cx, cy = xy("chest")
-            painter.setBrush(QColor(255, 255, 255, 180))
-            painter.drawEllipse(cx - 6, cy - 6, 12, 12)
+    def _hit(self, event):
+        pos = event.position() * (330 / self.width())
+        if QRectF(254, 337, 50, 40).contains(pos):
+            return "mic"
+        if QRectF(203, 337, 48, 40).contains(pos):
+            return "text"
+        if QRectF(255, 295, 52, 34).contains(pos):
+            return "menu"
+        if QRectF(22, 336, 180, 42).contains(pos):
+            return "caption"
+        return ""
 
-        def mousePressEvent(self, event) -> None:
-            if event.button() == Qt.MouseButton.LeftButton:
-                handle = self.windowHandle()
-                if handle is not None and handle.startSystemMove():
-                    return
-                self._drag = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            elif event.button() == Qt.MouseButton.RightButton:
-                menu = QMenu(self)
-                menu.addAction("Escuchar", on_listen)
-                menu.addAction("Avatar galaxia", lambda: self._set_style("galaxy"))
-                menu.addAction("Avatar humanoide", lambda: self._set_style("humanoid"))
-                menu.addAction("Quitar persistente" if self._pin else "Fijar en todos los escritorios", self._toggle_pin)
-                menu.addAction("Más grande", lambda: self._resize_by(32))
-                menu.addAction("Más pequeño", lambda: self._resize_by(-32))
-                menu.addAction("Ocultar", lambda: BUS.set_state(AvatarState.HIDDEN))
-                menu.addAction("Salir", on_quit)
-                menu.exec(event.globalPosition().toPoint())
+    def mouseMoveEvent(self, event):
+        self._over = self._hit(event)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if self._over else Qt.CursorShape.OpenHandCursor)
 
-        def _resize_by(self, step: int) -> None:
-            self._apply_size(self.width() + step)
+    def mousePressEvent(self, event):
+        hit = self._hit(event)
+        if event.button() == Qt.MouseButton.RightButton or hit == "menu":
+            self.menu(event.globalPosition().toPoint())
+        elif hit == "mic":
+            if BUS.state in (State.THINKING, State.EXECUTING, State.SEARCHING, State.SPEAKING):
+                self.cancel()
+            else:
+                self.listen()
+        elif hit == "text":
+            self.ask()
+        elif hit == "caption" and BUS.caption:
+            self.details()
+        elif self.windowHandle():
+            self.windowHandle().startSystemMove()
 
-        def mouseMoveEvent(self, event) -> None:
-            if self._drag is not None and event.buttons() & Qt.MouseButton.LeftButton:
-                self.move(event.globalPosition().toPoint() - self._drag)
+    def details(self):
+        from PySide6.QtWidgets import QMessageBox
 
-        def mouseReleaseEvent(self, _event) -> None:
-            self._drag = None
-            self._persist()
+        box = QMessageBox()
+        box.setWindowTitle("Jarvis")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(BUS.caption)
+        self._dialog = True
+        box.exec()
+        self._dialog = False
+        self.summon()
 
-        def mouseDoubleClickEvent(self, _event) -> None:
-            on_listen()
+    def ask(self):
+        self._dialog = True
+        text, ok = QInputDialog.getText(None, "Jarvis", "¿Qué necesitas?")
+        self._dialog = False
+        self.summon()
+        if ok and text.strip():
+            self.send(text)
 
-    app = QApplication.instance() or QApplication([])
-    win = Core()
-    win.show()
-    BUS.set_state(AvatarState.IDLE)
-    return app, win
+    def mouseDoubleClickEvent(self, event):
+        if not self._hit(event):
+            self.listen()
+
+    def wheelEvent(self, event):
+        self.width_hint += 20 if event.angleDelta().y() > 0 else -20
+        self.position()
+        self.save()
+
+    def select_provider(self, key):
+        if BUS.state not in (State.IDLE, State.ERROR):
+            return
+        self.settings.llm_order = [key] if key else self.default_order.copy()
+        self.reset_history()
+        BUS.caption = "Modelo · " + (key or "automático")
+        self.summon()
+
+    def launch_client(self, name):
+        term = next((t for t in ("konsole", "kitty", "alacritty", "xterm") if shutil.which(t)), None)
+        if not term:
+            BUS.caption = "Usa jarvis connect " + name + " desde tu terminal."
+        else:
+            subprocess.Popen([term, "-e", *CLIENTS[name]], cwd=Path.home(), env=client_env())
+            BUS.caption = "Sesión en terminal · " + name
+
+    def providers_menu(self, menu):
+        choices = menu.addMenu("Modelo de esta sesión")
+        choices.setEnabled(BUS.state in (State.IDLE, State.ERROR))
+        names = {
+            "": "Orden de config.yaml",
+            "openrouter": "OpenRouter",
+            "ollama": "Ollama local",
+            "codex": "ChatGPT · Codex",
+            "grok-cli": "Grok Build",
+            "groq": "Groq",
+            "gemini": "Gemini",
+            "nvidia": "NVIDIA",
+            "openai": "OpenAI API",
+            "anthropic": "Claude API",
+            "xai": "Grok API",
+        }
+        for key, label in names.items():
+            exists = True
+            if key in {"codex", "grok-cli"}:
+                exists = bool(shutil.which("codex" if key == "codex" else "grok"))
+            elif key not in ("", "ollama"):
+                exists = bool(getattr(self.settings, key + "_api_key"))
+            if key and hasattr(self.settings, key + "_llm_model"):
+                label += " · " + getattr(self.settings, key + "_llm_model")
+            action = choices.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self.settings.llm_order == ([key] if key else self.default_order))
+            action.setEnabled(exists)
+            action.triggered.connect(lambda checked=False, k=key: self.select_provider(k))
+        clients = menu.addMenu("Abrir cliente oficial")
+        for name, cmd in CLIENTS.items():
+            action = clients.addAction(
+                {
+                    "chatgpt": "Iniciar sesión con Codex",
+                    "grok": "Iniciar sesión con Grok",
+                    "claude": "Abrir Claude Code en terminal",
+                }[name]
+            )
+            action.setEnabled(bool(shutil.which(cmd[0])))
+            action.triggered.connect(lambda checked=False, k=name: self.launch_client(k))
+
+    def menu(self, pos):
+        menu = QMenu(self)
+        bg, ink, accent = self.colors()
+        menu.setStyleSheet(
+            f"QMenu {{ background: {bg.name()}; color: {ink.name()}; padding: 6px; border: 1px solid {accent.name()}; }}"
+            "QMenu::item { padding: 7px 22px; border-radius: 5px; }"
+            f"QMenu::item:selected {{ background: {accent.name()}; color: {bg.name()}; }}"
+            "QMenu::item:disabled { color: #858994; }"
+        )
+        menu.addAction("Hablar", self.listen)
+        menu.addAction("Escribir…", self.ask)
+        menu.addAction("Leer respuesta completa", self.details)
+        menu.addAction(
+            "Desactivar escucha local" if BUS.wake_active else "Activar escucha local", self.toggle_wake
+        )
+        if not self.demo:
+            self.providers_menu(menu)
+        menu.addSeparator()
+        switch = menu.addAction("Usar robot 3D" if self.galaxy else "Usar galaxia")
+        pin = menu.addAction("Solo este escritorio" if self.pinned else "Todos los escritorios")
+        menu.addAction("Ocultar", self.conceal)
+        menu.addAction("Salir", self.quit_app)
+        self._dialog = True
+        chosen = menu.exec(pos)
+        self._dialog = False
+        self._changed = time.monotonic()
+        menu.deleteLater()
+        if chosen is switch:
+            self.galaxy = not self.galaxy
+        elif chosen is pin:
+            self.pinned = not self.pinned
+            self.position()
+        self.save()

@@ -10,6 +10,8 @@ class Capability(str, Enum):
     EXECUTE = "EXECUTE"
     NETWORK = "NETWORK"
     CAMERA = "CAMERA"
+    SENSITIVE = "SENSITIVE"
+    CONTROL = "CONTROL"
     MICROPHONE = "MICROPHONE"
     SYSTEM = "SYSTEM"
     DESTRUCTIVE = "DESTRUCTIVE"
@@ -30,20 +32,14 @@ def evaluate(
     confirmed: bool,
     auto_confirm: list[str],
 ) -> PermissionDecision:
-    names = [c.value for c in capabilities]
     if Capability.CAMERA in capabilities and not camera_enabled:
         return PermissionDecision(False, False, "La cámara está desactivada en config.yaml")
     if Capability.EXECUTE in capabilities and not allow_shell:
         return PermissionDecision(False, False, "EXECUTE está desactivado")
     if Capability.DESTRUCTIVE in capabilities and not confirmed:
-        if Capability.DESTRUCTIVE.value in auto_confirm:
-            return PermissionDecision(True, False, "auto-confirm DESTRUCTIVE")
         return PermissionDecision(
             False,
             True,
-            "Operación destructiva. Confirma explícitamente: 'sí, elimínalo'.",
+            "Operación destructiva. Requiere autorización local.",
         )
-    if Capability.WRITE in capabilities and "delete" in names:
-        if not confirmed:
-            return PermissionDecision(False, True, "Escritura destructiva requiere confirmación")
     return PermissionDecision(True, False, "ok")

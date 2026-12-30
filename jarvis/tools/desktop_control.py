@@ -1,107 +1,211 @@
 from __future__ import annotations
 
+import json
 import shutil
-import subprocess
-from typing import Any
+from dataclasses import asdict
 
-from ..core.permissions import Capability
+from ..core.permissions import Capability as Cap
+from ..desktop import session as desk
 from .base import Tool
+from .controls import controls
+from .screen import visual_click
 
 
 def extra_desktop_tools() -> list[Tool]:
+    string, integer = {"type": "string"}, {"type": "integer"}
+    title = {"title": string}
+    control = [Cap.EXECUTE, Cap.CONTROL]
+    inspect = [Cap.READ, Cap.SENSITIVE]
+
+    def tool(name, description, props, required, caps, handler):
+        return Tool(
+            name, description, {"type": "object", "properties": props, "required": required}, caps, handler
+        )
+
     return [
-        Tool(
-            "close_window",
-            "Cierra la ventana activa o una por título (Alt+F4 / KWin).",
-            {"type": "object", "properties": {"title": {"type": "string"}}},
-            [Capability.SYSTEM, Capability.EXECUTE],
-            _close_window,
+        tool(
+            "desktop_status",
+            "Sesión y monitores con geometría lógica, escala y herramientas disponibles.",
+            {},
+            [],
+            [Cap.READ],
+            _status,
         ),
-        Tool(
+        tool(
             "list_windows",
-            "Lista ventanas abiertas si kdotool o wmctrl están disponibles.",
-            {"type": "object", "properties": {}},
-            [Capability.READ, Capability.SYSTEM],
-            _list_windows,
+            "Identificadores y títulos de ventanas.",
+            {},
+            [],
+            inspect,
+            lambda a, s: json.dumps(desk.windows(), ensure_ascii=False),
         ),
-        Tool(
+        tool(
+            "focus_window",
+            "Enfoca una ventana por título único o ID y comprueba el foco.",
+            title,
+            ["title"],
+            control,
+            lambda a, s: desk.window_action(a["title"]),
+        ),
+        tool(
+            "close_window",
+            "Cierra una ventana por título único o ID verificado.",
+            title,
+            ["title"],
+            control,
+            lambda a, s: desk.window_action(a["title"], close=True),
+        ),
+        tool(
+            "list_controls",
+            "Controles accesibles de la ventana activa. Filtro de nombre opcional.",
+            {**title, "name": string},
+            ["title"],
+            inspect,
+            controls,
+        ),
+        tool(
+            "activate_control",
+            "Pulsa un control visible único por nombre exacto, usando accesibilidad.",
+            {**title, "name": string},
+            ["title", "name"],
+            control,
+            lambda a, s: controls(a, s, True),
+        ),
+        tool(
+            "click_point",
+            "Clic en coordenadas lógicas globales proporcionadas por el usuario.",
+            {
+                **title,
+                "x": integer,
+                "y": integer,
+                "button": {"type": "string", "enum": ["left", "right", "middle"]},
+            },
+            ["title", "x", "y"],
+            control,
+            lambda a, s: desk.click(a["x"], a["y"], desk.check_active(a["title"]), a.get("button", "left")),
+        ),
+        tool(
+            "visual_click",
+            "Localiza un control por descripción, muestra una vista previa y comprueba que no cambie.",
+            {**title, "target": string, "monitor": string},
+            ["title", "target"],
+            [*control, Cap.NETWORK],
+            visual_click,
+        ),
+        tool(
             "scroll_screen",
-            "Hace scroll en la ventana activa (ydotool/xdotool). direction=up|down, amount=1-12.",
-            {"type": "object", "properties": {"direction": {"type": "string"}, "amount": {"type": "integer"}}},
-            [Capability.SYSTEM, Capability.EXECUTE],
+            "Desplaza la vista bajo el puntero. amount entre 1 y 12.",
+            {**title, "direction": {"type": "string", "enum": ["up", "down"]}, "amount": integer},
+            ["title", "direction"],
+            control,
             _scroll,
         ),
-        Tool(
+        tool(
             "send_keys",
-            "Envía atajos a la ventana activa. Ej: alt+F4, ctrl+t, ctrl+l.",
-            {"type": "object", "properties": {"keys": {"type": "string"}}, "required": ["keys"]},
-            [Capability.SYSTEM, Capability.EXECUTE],
-            _send_keys,
+            "Atajo, por ejemplo ctrl+l, ctrl+shift+p, enter o alt+f4.",
+            {**title, "keys": string},
+            ["title", "keys"],
+            control,
+            _keys,
+        ),
+        tool(
+            "type_text",
+            "Escribe una línea en el campo enfocado, sin pulsar Enter.",
+            {**title, "text": string},
+            ["title", "text"],
+            control,
+            _type,
         ),
     ]
 
 
-def _run(cmd: list[str], timeout: int = 8) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+def _status(_args, _settings):
+    return json.dumps(
+        {
+            "session": desk.desktop(),
+            "monitors": [asdict(m) for m in desk.monitors()],
+            "available": [
+                cmd for cmd in ("grim", "kdotool", "wtype", "ydotool", "spectacle") if shutil.which(cmd)
+            ],
+        }
+    )
 
 
-def _close_window(args: dict[str, Any], _s: Any) -> str:
-    title = str(args.get("title") or "").strip()
-    if title and shutil.which("kdotool"):
-        listed = _run(["kdotool", "search", "--name", title])
-        wid = (listed.stdout or "").strip().splitlines()
-        if wid:
-            _run(["kdotool", "windowclose", wid[0]])
-            return f"Cerré la ventana que coincidía con '{title}'."
-    if shutil.which("wmctrl") and title:
-        r = _run(["wmctrl", "-c", title])
-        if r.returncode == 0:
-            return f"Cerré '{title}' con wmctrl."
-    if shutil.which("ydotool"):
-        _run(["ydotool", "key", "56:1", "62:1", "62:0", "56:0"])
-        return "Envié Alt+F4 a la ventana activa (ydotool)."
-    if shutil.which("xdotool"):
-        _run(["xdotool", "getactivewindow", "windowclose"])
-        return "Cerré la ventana activa con xdotool."
-    if shutil.which("qdbus"):
-        _run(["qdbus", "org.kde.kglobalaccel", "/kglobalaccel", "org.kde.kglobalaccel.invoke", "kwin", "Window Close"])
-        return "Pedí a KWin cerrar la ventana activa."
-    return "No pude cerrar ventanas: instala kdotool o ydotool (Wayland)."
+def _scroll(args, _settings):
+    wid = desk.check_active(args["title"])
+    amount = min(12, max(1, args.get("amount", 3)))
+    up = args["direction"] == "up"
+    desk.check_pointer(wid)
+    if desk.x11():
+        desk.run("xdotool", "click", "--repeat", str(amount), "4" if up else "5")
+    else:
+        desk.run("ydotool", "mousemove", "-w", "--", "0", str(amount if up else -amount))
+    return f"Desplazamiento enviado ({amount})."
 
 
-def _list_windows(_args: dict[str, Any], _s: Any) -> str:
-    if shutil.which("kdotool"):
-        out = _run(["kdotool", "search", ""])
-        return (out.stdout or out.stderr or "sin ventanas")[:1200]
-    if shutil.which("wmctrl"):
-        out = _run(["wmctrl", "-l"])
-        return (out.stdout or "sin ventanas")[:1200]
-    return "Instala kdotool (AUR) para listar ventanas en Plasma Wayland."
+CODES = {
+    "ctrl": 29,
+    "shift": 42,
+    "alt": 56,
+    "super": 125,
+    "tab": 15,
+    "enter": 28,
+    "esc": 1,
+    "backspace": 14,
+    "space": 57,
+    "left": 105,
+    "right": 106,
+    "up": 103,
+    "down": 108,
+    "home": 102,
+    "end": 107,
+    "delete": 111,
+    "pageup": 104,
+    "pagedown": 109,
+    "f11": 87,
+    "f12": 88,
+}
+for start, keys in [(2, "1234567890"), (16, "qwertyuiop"), (30, "asdfghjkl"), (44, "zxcvbnm")]:
+    CODES.update({k: start + i for i, k in enumerate(keys)})
+CODES.update({f"f{i}": 58 + i for i in range(1, 11)})
 
 
-def _scroll(args: dict[str, Any], _s: Any) -> str:
-    direction = str(args.get("direction") or "down").lower()
-    amount = max(1, min(12, int(args.get("amount") or 3)))
-    if shutil.which("ydotool"):
-        btn = "5" if direction == "down" else "4"
-        for _ in range(amount):
-            _run(["ydotool", "click", btn])
-        return f"Scroll {direction} x{amount}"
-    if shutil.which("xdotool"):
-        btn = "5" if direction == "down" else "4"
-        _run(["xdotool", "click", "--repeat", str(amount), btn])
-        return f"Scroll {direction} x{amount}"
-    return "Para scroll en Wayland instala ydotool y el daemon ydotoold."
+def _keys(args, _settings):
+    keys = args["keys"].lower().split("+")
+    if (
+        not set(keys) <= CODES.keys()
+        or len(set(keys)) != len(keys)
+        or not set(keys[:-1]) <= {"ctrl", "alt", "shift", "super"}
+    ):
+        raise ValueError("Atajo no admitido.")
+    desk.check_active(args["title"])
+    if desk.x11():
+        special = {
+            "enter": "Return",
+            "esc": "Escape",
+            "backspace": "BackSpace",
+            "pageup": "Prior",
+            "pagedown": "Next",
+        }
+        desk.run("xdotool", "key", "+".join(special.get(k, k.capitalize()) for k in keys))
+    else:
+        desk.run(
+            "ydotool", "key", *[f"{CODES[k]}:1" for k in keys], *[f"{CODES[k]}:0" for k in reversed(keys)]
+        )
+    return "Atajo enviado."
 
 
-def _send_keys(args: dict[str, Any], _s: Any) -> str:
-    keys = str(args.get("keys") or "").strip()
-    if not keys:
-        return "Faltan teclas."
-    if shutil.which("xdotool"):
-        _run(["xdotool", "key", keys.replace("+", "+")])
-        return f"Teclas: {keys}"
-    if shutil.which("wtype"):
-        _run(["wtype", "-k", keys])
-        return f"Teclas: {keys}"
-    return "Instala xdotool o wtype/ydotool para enviar teclas."
+def _type(args, _settings):
+    text = args["text"]
+    if not text.isprintable() or len(text) > 1000:
+        raise ValueError("Escribe una línea corta sin caracteres de control.")
+    desk.check_active(args["title"])
+    if desk.x11():
+        desk.run("xdotool", "type", "--file", "-", stdin=text, timeout=25)
+    elif desk.desktop() == "hyprland" and shutil.which("wtype"):
+        desk.run("wtype", "-", stdin=text)
+    else:
+        if not text.isascii():
+            raise ValueError("Este método solo admite ASCII. Usa edición de archivos para Unicode.")
+        desk.run("ydotool", "type", "--file", "-", stdin=text, timeout=35)
+    return "Texto enviado. Verifica el contenido antes de pulsar Enter."
