@@ -26,13 +26,22 @@ def contains_wake(text: str, settings: Settings) -> bool:
     return bool(_activation(settings).search(text))
 
 
-def reply(user_text: str, settings: Settings, history: list[dict[str, str]]) -> str:
+def reply(user_text: str, settings: Settings, history: list[dict[str, str]], *, voice=False) -> str:
     clean = strip_wake(user_text, settings)
     normalized = "".join(
         c for c in unicodedata.normalize("NFD", clean.lower()) if not unicodedata.combining(c)
     )
-    if normalized in {"", "hola", "estas ahi", "hablame", "hola, estas ahi", "me escuchas", "buenas"}:
-        return "Aquí estoy, Juan. Te escucho."
+    greeting = " ".join(re.findall(r"\w+", normalized))
+    if re.fullmatch(
+        r"(?:hola |buenas )?(?:me (?:escuchas|oyes|puedes escuchar|puedes oir)|"
+        r"puedes (?:escucharme|oirme))(?: bien)?",
+        greeting,
+    ):
+        if voice:
+            return "Sí, Juan. Te escucho. ¿Qué necesitas?"
+        return "Recibí tu mensaje escrito. Para probar el micrófono, di «Jarvis, ¿me escuchas?»."
+    if greeting in {"", "hola", "estas ahi", "hablame", "hola estas ahi", "buenas"}:
+        return "Aquí estoy, Juan. Te escucho." if voice else "Aquí estoy, Juan. ¿Qué necesitas?"
     local_sites = {
         "abre youtube": "https://www.youtube.com/",
         "abre google": "https://www.google.com/",
@@ -60,6 +69,11 @@ def reply(user_text: str, settings: Settings, history: list[dict[str, str]]) -> 
         "Para editar usa read_lines, replace_line con el texto exacto y open_editor con line. "
         "Si algo es ambiguo, pide aclaración. Sé breve."
     )
+    if voice:
+        system += (
+            " Este turno llegó por micrófono y fue transcrito por Jarvis. "
+            "Recibiste la transcripción, no puedes evaluar la calidad del audio."
+        )
     messages = [{"role": "system", "content": system}]
     memory = MEMORY.context_block() if settings.memory_enabled else ""
     if memory:

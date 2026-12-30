@@ -117,7 +117,7 @@ def main(argv=None):
                 arg = transcribe(path, settings)
         if not arg:
             parser.error("Falta una instrucción.")
-        spoken = reply(arg, settings, [])
+        spoken = reply(arg, settings, [], voice=args.mode == "once")
         print(spoken)
         if settings.tts_engine != "off":
             from .audio import speak

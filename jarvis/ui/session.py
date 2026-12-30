@@ -140,16 +140,16 @@ class Session(QObject):
     def resume(self):
         self.win.suspend(False)
 
-    def submit(self, text=None, held=False):
+    def submit(self, text=None, held=False, *, voice=False):
         if not self.busy.acquire(blocking=False):
             return
         self.pause_wake.set()
         self.abort.clear()
         self.stop_audio.clear()
         self.win.wake_up.emit()
-        threading.Thread(target=self.turn, args=(text, held), daemon=True).start()
+        threading.Thread(target=self.turn, args=(text, held, voice or text is None), daemon=True).start()
 
-    def turn(self, text, held):
+    def turn(self, text, held, voice):
         reviewer.set(self.review)
         cancelled.set(self.abort.is_set)
         try:
@@ -168,7 +168,7 @@ class Session(QObject):
             if not text.strip() or self.abort.is_set():
                 return
             BUS.caption = text
-            spoken = reply(text, self.settings, self.history)
+            spoken = reply(text, self.settings, self.history, voice=voice)
             if self.abort.is_set():
                 return
             self.history = [
@@ -223,13 +223,19 @@ class Session(QObject):
                     if self.pause_wake.is_set() or not wav.stat().st_size:
                         continue
                     # The activation gate is local. Online dictation is opt-in.
-                    words = activation(wav, self.settings)
+                    try:
+                        words = activation(wav, self.settings)
+                    except json.JSONDecodeError:
+                        log("WAKE", kind="InvalidResult")
+                        self.failed.emit("No pude interpretar esa frase. Sigo escuchando.")
+                        self.shutdown.wait(0.5)
+                        continue
                     if (
                         BUS.wake_active
                         and not self.pause_wake.is_set()
                         and contains_wake(words, self.settings)
                     ):
-                        self.submit(words)
+                        self.submit(words, voice=True)
         except Exception as exc:
             BUS.wake_active = False
             self.failed.emit(f"Activación local: {str(exc)[:180]}")

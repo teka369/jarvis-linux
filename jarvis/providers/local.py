@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import wave
 from functools import lru_cache
 from pathlib import Path
@@ -83,6 +84,17 @@ SHORT_COMMANDS = [
 ]
 
 
+def _word_results(raw):
+    # Vosk can format decimal fields using Qt's LC_NUMERIC. Repair only
+    # word metadata, never the transcript or the process-wide locale.
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        fixed = re.sub(r'("(?:conf|start|end)"\s*:\s*\d+),(\d+)(?=\s*[,}])', r"\1.\2", raw)
+        data = json.loads(fixed)
+    return data.get("result", [])
+
+
 def _grammar(path, settings, phrases):
     from vosk import KaldiRecognizer
 
@@ -94,8 +106,8 @@ def _grammar(path, settings, phrases):
         parts = []
         while chunk := stream.readframes(8000):
             if detector.AcceptWaveform(chunk):
-                parts.extend(json.loads(detector.Result()).get("result", []))
-        parts.extend(json.loads(detector.FinalResult()).get("result", []))
+                parts.extend(_word_results(detector.Result()))
+        parts.extend(_word_results(detector.FinalResult()))
     return parts
 
 

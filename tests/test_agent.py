@@ -138,3 +138,19 @@ def test_orchestrator_reads_changes_and_rechecks_real_file(monkeypatch, tmp_path
         assert path.read_text() == "a=1\ndebug = False\n"
     finally:
         reviewer.reset(key)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hola Jarvis, ¿puedes escucharme?",
+        "hola jarvis puedes escucharme",
+        "Jarvis ¿me puedes escuchar bien?",
+        "¿Me oyes?",
+        "Jarvis, ¿puedes oírme?",
+    ],
+)
+def test_mic_check_is_local_and_source_aware(text):
+    settings = Settings(llm_order=[])
+    assert "Te escucho" in agent.reply(text, settings, [], voice=True)
+    assert "escrito" in agent.reply(text, settings, [])
