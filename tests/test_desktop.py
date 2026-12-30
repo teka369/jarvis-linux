@@ -126,3 +126,17 @@ def test_plasma_compensates_cursor_acceleration(monkeypatch):
     assert run.call_args_list[0].args == ("ydotool", "mousemove", "--", "480", "-100")
     assert run.call_args_list[1].args == ("ydotool", "mousemove", "--", "-1", "1")
     assert run.call_args.args == ("ydotool", "click", "0xC0")
+
+
+def test_same_title_changed_during_approval(monkeypatch):
+    from jarvis.config import Settings
+    from jarvis.core.approval import reviewer
+    from jarvis.tools import get_registry
+
+    monkeypatch.setattr(desk, "active", Mock(side_effect=[("0x1", "YouTube"), ("0x2", "YouTube")]))
+    key = reviewer.set(lambda *a: True)
+    try:
+        result = get_registry().execute("send_keys", {"title": "YouTube", "keys": "enter"}, Settings())
+        assert "Cambió la ventana" in result
+    finally:
+        reviewer.reset(key)

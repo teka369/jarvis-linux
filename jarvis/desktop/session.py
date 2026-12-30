@@ -103,7 +103,7 @@ def check_active(title):
 
 
 def window_action(title, close=False):
-    wid, name = target(title) if title else active()
+    wid, name = target(title)
     if desktop() == "hyprland":
         if not re.fullmatch(r"0x[a-fA-F0-9]+", wid):
             raise ValueError("Identificador de Hyprland inválido.")

@@ -59,6 +59,12 @@ class ToolRegistry:
                 return f"PERMISO_DENEGADO: {decision.reason}"
             if cancelled.get()():
                 raise Declined
+            controlled = Capability.CONTROL in tool.capabilities
+            bound_window = None
+            if controlled and name not in {"focus_window", "close_window"}:
+                from ..desktop.session import check_active
+
+                bound_window = check_active(arguments["title"])
             # No arguments from a model can grant a capability. Sensitive actions
             # remain interactive even with legacy auto_confirm configurations.
             if (
@@ -81,6 +87,8 @@ class ToolRegistry:
                 }
             ):
                 approve(name, arguments)
+            if bound_window is not None and check_active(arguments["title"]) != bound_window:
+                raise RuntimeError("Cambió la ventana durante la autorización.")
             log("TOOL_CALL", tool=name)
             result = tool.handler(arguments, settings)
         except Declined:

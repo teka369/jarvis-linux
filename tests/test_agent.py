@@ -100,3 +100,41 @@ def test_cli_voice_flag_order(args, capsys):
 
     assert main(args) == 0
     assert "Aquí estoy" in capsys.readouterr().out
+
+
+def test_orchestrator_reads_changes_and_rechecks_real_file(monkeypatch, tmp_path):
+    monkeypatch.setattr("jarvis.safety.HOME", tmp_path)
+    path = tmp_path / "app.py"
+    path.write_text("a=1\ndebug = True\n")
+    changed = {"path": "app.py", "line": 2}
+    requests = []
+
+    def plan(messages, settings):
+        requests.append(messages[-1]["content"])
+        if len(requests) == 1:
+            return {"tools": [{"name": "read_lines", "arguments": changed}]}
+        if len(requests) == 2:
+            assert "debug = True" in requests[-1]
+            return {
+                "tools": [
+                    {
+                        "name": "replace_line",
+                        "arguments": {**changed, "expected": "debug = True", "replacement": "debug = False"},
+                    }
+                ]
+            }
+        if len(requests) == 3:
+            assert "guardada y verificada" in requests[-1]
+            return {"tools": [{"name": "read_lines", "arguments": changed}]}
+        assert "debug = False" in requests[-1]
+        return {"text": "Guardado"}
+
+    monkeypatch.setattr(agent, "complete", plan)
+    reviews = []
+    key = reviewer.set(lambda name, args: reviews.append(name) or True)
+    try:
+        assert agent.reply("cambia la segunda línea", Settings(), []) == "Guardado"
+        assert reviews == ["read_lines", "replace_line", "read_lines"]
+        assert path.read_text() == "a=1\ndebug = False\n"
+    finally:
+        reviewer.reset(key)

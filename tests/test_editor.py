@@ -51,3 +51,15 @@ def test_secrets_and_escape(run, tmp_path):
     with pytest.raises(SafetyError):
         assert_safe_command("/tmp/code --flag", Settings(allowed_bins=["code"]))
     assert run("open_editor", path="x", editor="sh").startswith("Error")
+
+
+def test_no_copy_through_nested_symlink(run, tmp_path):
+    src = tmp_path / "a.txt"
+    src.write_text("new")
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    keep = tmp_path / "keep"
+    keep.write_text("old")
+    (folder / src.name).symlink_to(keep)
+    assert "Error" in run("copy_path", src=src.name, dst=folder.name)
+    assert keep.read_text() == "old"

@@ -119,22 +119,31 @@ def _mkdir(args: dict[str, Any], _s: Any) -> str:
     return f"Carpeta lista: {path}"
 
 
-def _move(args: dict[str, Any], _s: Any) -> str:
+def _paths(args):
     src = assert_safe_path(str(args.get("src") or ""))
     dst = assert_safe_path(str(args.get("dst") or ""))
     if not src.exists():
-        return f"No existe {src}"
+        raise ValueError(f"No existe {src}")
+    if src == Path.home() or (src.is_dir() and dst.is_relative_to(src)):
+        raise ValueError("Elige una carpeta específica y un destino externo a ella.")
+    if dst.is_dir():
+        if (dst / src.name).is_symlink():
+            raise ValueError("El destino contiene un enlace simbólico.")
+        dst = assert_safe_path(str(dst / src.name))
+    if dst.exists():
+        raise ValueError("El destino ya existe. Elige una ruta nueva.")
     dst.parent.mkdir(parents=True, exist_ok=True)
+    return src, dst
+
+
+def _move(args: dict[str, Any], _s: Any) -> str:
+    src, dst = _paths(args)
     shutil.move(str(src), str(dst))
     return f"Moví {src} → {dst}"
 
 
 def _copy(args: dict[str, Any], _s: Any) -> str:
-    src = assert_safe_path(str(args.get("src") or ""))
-    dst = assert_safe_path(str(args.get("dst") or ""))
-    if not src.exists():
-        return f"No existe {src}"
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    src, dst = _paths(args)
     if src.is_dir():
         shutil.copytree(src, dst, symlinks=True)
     else:
